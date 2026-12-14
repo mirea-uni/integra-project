@@ -18,12 +18,20 @@ dp = Dispatcher()
 main_keyboard = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="➕ Добавить предложение")],
+        [KeyboardButton(text="📎 Загрузить КП")],
         [KeyboardButton(text="📋 Мои предложения")],
         [KeyboardButton(text="📊 Сравнить предложения")]
     ],
     resize_keyboard=True
 )
-
+# Согласие на обработку файла
+consent_keyboard = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="✅ Согласен")],
+        [KeyboardButton(text="❌ Отказаться")]
+    ],
+    resize_keyboard=True
+)
 # Выбор валюты
 currency_keyboard = ReplyKeyboardMarkup(
     keyboard=[
@@ -45,6 +53,11 @@ class OfferForm(StatesGroup):
     delivery = State()
     payment = State()
 
+# Этапы загрузки коммерческого предложения
+class UploadForm(StatesGroup):
+    consent = State()
+    document = State()
+
 
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
@@ -63,6 +76,88 @@ async def add_offer(message: Message, state: FSMContext):
     await state.clear()
     await state.set_state(OfferForm.inn)
     await message.answer("Введите ИНН поставщика:")
+
+# Загрузка коммерческого предложения
+@dp.message(F.text == "📎 Загрузить КП")
+async def upload_offer(message: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(UploadForm.consent)
+
+    await message.answer(
+        "⚠️ Внимание!\n\n"
+        "Коммерческое предложение может содержать персональные "
+        "или конфиденциальные данные.\n\n"
+        "При обработке файла его данные будут переданы "
+        "сервису искусственного интеллекта.\n\n"
+        "Вы можете отказаться от загрузки файла "
+        "и ввести данные вручную.\n\n"
+        "Вы согласны?",
+        reply_markup=consent_keyboard
+    )
+
+
+# Отказ от загрузки
+@dp.message(F.text == "❌ Отказаться")
+async def reject_upload(message: Message, state: FSMContext):
+    await state.clear()
+
+    await message.answer(
+        "Загрузка отменена. Вы можете ввести данные вручную.",
+        reply_markup=main_keyboard
+    )
+
+
+# Согласие пользователя
+@dp.message(UploadForm.consent, F.text == "✅ Согласен")
+async def accept_upload(message: Message, state: FSMContext):
+    await state.set_state(UploadForm.document)
+
+    await message.answer(
+        "Отправьте файл коммерческого предложения.",
+        reply_markup=ReplyKeyboardMarkup(
+            keyboard=[
+                [KeyboardButton(text="❌ Отказаться")]
+            ],
+            resize_keyboard=True
+        )
+    )
+
+# Получение файла
+@dp.message(UploadForm.document, F.document)
+async def receive_document(message: Message, state: FSMContext):
+    await state.clear()
+
+    await message.answer(
+        "Файл получен.\n"
+        "Обработка файла с помощью ИИ пока не подключена.",
+        reply_markup=main_keyboard
+    )
+
+
+# Проверка согласия
+@dp.message(UploadForm.consent)
+async def check_consent(message: Message):
+    await message.answer(
+        "Пожалуйста, подтвердите согласие или откажитесь.",
+        reply_markup=consent_keyboard
+    )
+
+
+# Проверка отправленного файла
+@dp.message(UploadForm.document)
+async def check_document(message: Message):
+    await message.answer(
+        "Пожалуйста, отправьте документ или отмените загрузку."
+    )
+
+
+# Файл без согласия
+@dp.message(F.document)
+async def document_without_consent(message: Message):
+    await message.answer(
+        "Для загрузки файла выберите «📎 Загрузить КП» "
+        "и подтвердите согласие."
+    )
 
 
 @dp.message(OfferForm.inn, F.text)
