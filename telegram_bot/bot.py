@@ -8,6 +8,9 @@ from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from dotenv import load_dotenv
+from integrations.dadata_client import find_company
+from integrations.cbr_client import get_rub_rate
+from decimal import Decimal
 
 load_dotenv()
 
@@ -168,7 +171,21 @@ async def get_inn(message: Message, state: FSMContext):
         await message.answer("ИНН должен содержать 10 или 12 цифр.")
         return
 
-    await state.update_data(inn=inn)
+    company = await find_company(inn)
+
+    if company is None:
+        await message.answer(
+            "Организация не найдена или сервис недоступен. Попробуйте ещё раз."
+        )
+        return
+
+    await state.update_data(
+        inn=inn,
+        supplier_id=company["id"],
+        supplier_name=company["name"]
+    )
+
+    await message.answer(f"Организация: {company['name']}")
     await state.set_state(OfferForm.price)
     await message.answer("Введите стоимость предложения:")
 
@@ -215,14 +232,30 @@ async def get_delivery(message: Message, state: FSMContext):
 
 
 @dp.message(OfferForm.payment, F.text)
+@dp.message(OfferForm.payment, F.text)
 async def get_payment(message: Message, state: FSMContext):
     await state.update_data(payment=message.text)
     data = await state.get_data()
 
+    rate = await get_rub_rate(data["currency"])
+
+    if rate is None:
+        await message.answer(
+            "Не удалось получить курс валюты. Попробуйте позже."
+        )
+        return
+
+    price_rub = (
+        Decimal(str(data["price"])) * rate
+    ).quantize(Decimal("0.01"))
+
     await message.answer(
         "Данные предложения:\n\n"
+        f"Организация: {data['supplier_name']}\n"
         f"ИНН: {data['inn']}\n"
         f"Стоимость: {data['price']:.2f} {data['currency']}\n"
+        f"Курс валюты: {rate}\n"
+        f"Стоимость в рублях: {price_rub:.2f} RUB\n"
         f"Срок поставки: {data['delivery']}\n"
         f"Условия оплаты: {data['payment']}\n\n"
         "Данные введены. Сохранение пока не подключено.",
@@ -230,7 +263,6 @@ async def get_payment(message: Message, state: FSMContext):
     )
 
     await state.clear()
-
 
 # Просмотр предложений
 @dp.message(F.text == "📋 Мои предложения")
