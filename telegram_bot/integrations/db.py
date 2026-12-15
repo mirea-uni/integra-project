@@ -45,6 +45,90 @@ async def log_integration(
 
 
 # ---------------------------------------------------------------------------
+# Пользователи (схема app)
+# ---------------------------------------------------------------------------
+
+async def ensure_user(
+    telegram_id: int,
+    username: str | None,
+    first_name: str | None,
+) -> int:
+    """Создаёт пользователя, если его ещё нет, и возвращает его id.
+
+    Если пользователь уже есть — обновляет ник и имя (люди их меняют),
+    дата первого запуска (created_at) сохраняется.
+    Вызывать на команде /start.
+    """
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO app.users (telegram_id, username, first_name)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (telegram_id) DO UPDATE
+                SET username = EXCLUDED.username,
+                    first_name = EXCLUDED.first_name
+            """,
+            telegram_id, username, first_name,
+        )
+        row = await conn.fetchrow(
+            "SELECT id FROM app.users WHERE telegram_id = $1", telegram_id,
+        )
+        return row["id"]
+
+
+# ---------------------------------------------------------------------------
+# Предложения (схема app) — ядро проекта
+# ---------------------------------------------------------------------------
+
+async def save_offer(
+    user_id: int,
+    supplier_id: int,
+    rate_id: int | None,
+    price,
+    currency: str,
+    price_rub,
+    delivery: str,
+    payment: str,
+) -> int:
+    """Сохраняет коммерческое предложение в app.offers. Возвращает id записи.
+
+    rate_id = None, только если валюта RUB (пересчёт не нужен).
+    """
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO app.offers
+                (user_id, supplier_id, rate_id, price, currency, price_rub, delivery, payment)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING id
+            """,
+            user_id, supplier_id, rate_id, price, currency, price_rub,
+            delivery, payment,
+        )
+        return row["id"]
+
+
+async def get_user_offers(telegram_id: int) -> list[asyncpg.Record]:
+    """Возвращает все предложения пользователя (свежие первыми) для «📋 Мои предложения»."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        return await conn.fetch(
+            """
+            SELECT o.id, s.name AS supplier_name, o.price, o.currency,
+                   o.price_rub, o.delivery, o.payment, o.created_at
+            FROM app.offers o
+            JOIN app.users u     ON u.id = o.user_id
+            JOIN raw.suppliers s ON s.id = o.supplier_id
+            WHERE u.telegram_id = $1
+            ORDER BY o.created_at DESC
+            """,
+            telegram_id,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Поставщики (схема raw) — кэш DaData
 # ---------------------------------------------------------------------------
 

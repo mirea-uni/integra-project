@@ -1,15 +1,17 @@
 """Клиент ЦБ РФ: официальные курсы валют для пересчёта цен в рубли.
 
-Использование (для бэкендера — только это):
+Использование (для бэкендера):
 
-    from integrations.cbr_client import get_rub_rate
+    from integrations.cbr_client import get_rub_rate, get_rub_rate_info
 
-    rate = await get_rub_rate("USD")   # Decimal, например Decimal('82.7937')
+    rate = await get_rub_rate("USD")        # Decimal, например Decimal('82.7937')
     price_rub = price * rate
 
-    rate = await get_rub_rate("RUB")   # всегда Decimal('1')
+    info = await get_rub_rate_info("USD")   # {"rate": Decimal, "rate_id": int}
+    # rate_id нужен, чтобы сохранить ссылку на курс в app.offers.rate_id
+    # (для RUB rate_id = None — пересчёт не требуется)
 
-Возвращает None, только если курса нет ни в базе, ни у ЦБ (крайне маловероятно).
+Возвращается None, только если курса нет ни в базе, ни у ЦБ (крайне маловероятно).
 
 Логика работы:
   1. если курс за последние 14 дней уже есть в raw.currency_rates — берём его,
@@ -38,16 +40,30 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (integra-project bot)"}
 
 async def get_rub_rate(currency: str, on_date: date | None = None) -> Decimal | None:
     """Возвращает курс ЦБ РФ: сколько рублей за 1 единицу валюты."""
+    info = await _resolve_rate(currency, on_date)
+    return info["rate"] if info is not None else None
+
+
+async def get_rub_rate_info(currency: str, on_date: date | None = None) -> dict | None:
+    """Возвращает {"rate": Decimal, "rate_id": int|None} для сохранения предложения.
+
+    rate_id — id строки в raw.currency_rates (для RUB всегда None).
+    """
+    return await _resolve_rate(currency, on_date)
+
+
+async def _resolve_rate(currency: str, on_date: date | None) -> dict | None:
+    """Общая логика: кэш 14 дней → ЦБ → последний известный курс."""
     currency = currency.upper().strip()
     if currency == "RUB":
-        return Decimal("1")
+        return {"rate": Decimal("1"), "rate_id": None}
 
     today = on_date or date.today()
 
     # 1. Смотрим, что уже есть в базе
     cached = await get_latest_rate(currency)
     if cached is not None and (today - cached["rate_date"]).days <= MAX_RATE_AGE_DAYS:
-        return cached["rate"]
+        return {"rate": cached["rate"], "rate_id": cached["id"]}
 
     # 2. Запрашиваем свежий XML у ЦБ РФ
     try:
@@ -58,7 +74,9 @@ async def get_rub_rate(currency: str, on_date: date | None = None) -> Decimal | 
     except Exception as exc:
         # Сервис недоступен — отдаём последний известный курс, но логируем ошибку
         await log_integration("cbr", f"курс {currency}", "error", str(exc)[:300])
-        return cached["rate"] if cached is not None else None
+        if cached is not None:
+            return {"rate": cached["rate"], "rate_id": cached["id"]}
+        return None
 
     # 3. Разбираем XML. В файле: дата + список валют с номиналом и значением
     try:
@@ -75,12 +93,15 @@ async def get_rub_rate(currency: str, on_date: date | None = None) -> Decimal | 
         rates[code] = (value / nominal).quantize(Decimal("0.0001"))
 
     # 4. Сохраняем все полученные курсы (USD, EUR и прочие пригодятся)
+    rate_ids: dict[str, int] = {}
     for code, rate in rates.items():
-        await save_rate(code, rate, xml_date)
+        rate_ids[code] = await save_rate(code, rate, xml_date)
     await log_integration("cbr", f"курсы за {xml_date}", "success", None)
 
     # 5. Отдаём запрошенную валюту; если ЦБ её не торгует — последний известный
     if currency in rates:
-        return rates[currency]
+        return {"rate": rates[currency], "rate_id": rate_ids[currency]}
     await log_integration("cbr", f"курс {currency}", "error", "Валюта не найдена в справочнике ЦБ")
-    return cached["rate"] if cached is not None else None
+    if cached is not None:
+        return {"rate": cached["rate"], "rate_id": cached["id"]}
+    return None
