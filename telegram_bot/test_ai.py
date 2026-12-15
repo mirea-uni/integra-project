@@ -12,24 +12,36 @@ from integrations.ollama import ask, AIError
 
 class AITests(IsolatedAsyncioTestCase):
     @patch.dict(os.environ, OLLAMA_TOKEN="test")
+    @patch("integrations.ollama.log_integration")
     @patch("httpx.AsyncClient.post")
-    async def test_request(self, post):
+    async def test_request(self, post, log):
         post.return_value = httpx.Response(
             200, request=httpx.Request("POST", "https://example.org"),
             json={"choices": [{"message": {"content": "1. Поставка за 5 дней"}}]},
         )
         self.assertEqual(await ask("summary", "5 дней"), "• Поставка за 5 дней")
+        log.assert_awaited_once_with("ollama", "summary: 6 симв.", "success", None)
         payload = post.await_args.kwargs["json"]
         self.assertEqual(payload["reasoning_effort"], "none")
         self.assertIs(payload["stream"], False)
         with self.assertRaises(AIError):
             await ask("style", "7 дней")
+        self.assertEqual(log.await_args.args[:3], ("ollama", "style: 6 симв.", "error"))
+        post.side_effect = httpx.ReadTimeout("x" * 400)
+        with self.assertRaises(AIError):
+            await ask("term", "аванс")
+        log.assert_awaited_with("ollama", "term: 5 симв.", "error", "x" * 300)
+        self.assertEqual(log.await_count, 3)
 
     @patch("bot.ask", return_value="Ответ")
     @patch("bot.get_user_offers")
     async def test_actions(self, offers, model):
         offers.return_value = [
             dict(id=i, supplier_name="Фирма", price_rub=i * 100,
+                 supplier_status="LIQUIDATING" if i == 1 else "ACTIVE",
+                 supplier_opf="ООО", supplier_okved="62.01",
+                 supplier_region="Москва" if i == 1 else None,
+                 supplier_reg_date="2020-05-01",
                  delivery="завтра", payment="аванс") for i in (1, 2)
         ]
         for mode, text in [("style", "№1"), ("summary", "текст"),
@@ -42,6 +54,11 @@ class AITests(IsolatedAsyncioTestCase):
             state.clear.assert_awaited_once()
         self.assertIn("100.00 ₽", message.answer.await_args_list[0].args[0])
         self.assertNotIn("Фирма", model.await_args.args[1])
+        source = model.await_args.args[1]
+        self.assertEqual(source.count("Сведения об организации"), 2)
+        for value in ("КП А дешевле", "в процессе ликвидации", "действует",
+                      "ООО", "62.01", "2020-05-01", "Москва", "Регион: нет данных"):
+            self.assertIn(value, source)
         model.reset_mock()
         message.text = "1 99"
         await bot.process_ai(message, state)

@@ -1,8 +1,11 @@
+import logging
 import os
 import re
 from collections import Counter
 
 import httpx
+
+from .db import log_integration
 
 
 URL = "https://ollama.kalin-ka.ru/v1/chat/completions"
@@ -22,9 +25,11 @@ PROMPTS = {
         "Если термин непонятен, попроси уточнить контекст."
     ),
     "compare": (
-        "Сравни А и Б. Напиши две короткие строки: «Поставка» и «Оплата». "
-        "В каждой укажи отличие А от Б или напиши «одинаково», если условия совпадают. "
-        "Не оценивай цену и не выбирай победителя."
+        "Сравни КП А и Б в трёх коротких строках. "
+        "Цена и риски: возьми готовый вывод о цене и укажи статусы А и Б из DaData. "
+        "Отметь ликвидацию, банкротство или реорганизацию, если они указаны. "
+        "Статус «действует» не гарантирует надёжность. Не додумывай риски. "
+        "Поставка: сравни сроки. Оплата: сравни условия."
     ),
 }
 
@@ -38,6 +43,25 @@ def numbers(text: str) -> Counter:
 
 
 async def ask(mode: str, source: str) -> str:
+    summary = f"{mode}: {len(source)} симв."
+    try:
+        result = await _request(mode, source)
+    except AIError as exc:
+        cause = exc.__cause__ or exc
+        await _log(summary, "error", (str(cause) or type(cause).__name__)[:300])
+        raise
+    await _log(summary, "success", None)
+    return result
+
+
+async def _log(summary, status, error):
+    try:
+        await log_integration("ollama", summary, status, error)
+    except Exception:
+        logging.exception("Не удалось записать вызов Ollama в tech.integration_log")
+
+
+async def _request(mode: str, source: str) -> str:
     token = os.getenv("OLLAMA_TOKEN", "").strip()
     if not token:
         raise AIError("ИИ не настроен. Администратору нужно указать OLLAMA_TOKEN.")
@@ -63,11 +87,11 @@ async def ask(mode: str, source: str) -> str:
             choice = response.json()["choices"][0]
             result = choice["message"]["content"]
             if choice.get("finish_reason") == "length" or not isinstance(result, str):
-                raise ValueError
+                raise ValueError("Ответ обрезан или отсутствует текст")
             result = re.sub(r"<think>.*?</think>", "", result, flags=re.S).strip()
             if not result or "<think>" in result or "</think>" in result or len(result) > 3500:
-                raise ValueError
-    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+                raise ValueError("Некорректный текст ответа Ollama")
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
         raise AIError("Не удалось получить ответ ИИ. Попробуйте ещё раз позже.") from exc
 
     if mode != "term":

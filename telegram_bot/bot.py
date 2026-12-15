@@ -593,6 +593,32 @@ def conditions(offer):
     return f"Поставка: {offer['delivery']}\nОплата: {offer['payment']}"
 
 
+SUPPLIER_STATUSES = {
+    "ACTIVE": "действует",
+    "LIQUIDATING": "в процессе ликвидации",
+    "LIQUIDATED": "ликвидирована",
+    "BANKRUPT": "банкротство",
+    "REORGANIZING": "в процессе реорганизации",
+}
+
+
+def supplier_status(offer):
+    code = offer["supplier_status"]
+    return SUPPLIER_STATUSES.get(code, code or "нет данных")
+
+
+def comparison_block(label, offer):
+    return (
+        f"КП {label}\n{conditions(offer)}\n"
+        f"Сведения об организации (DaData) — {label}\n"
+        f"Статус: {supplier_status(offer)}\n"
+        f"ОПФ: {offer['supplier_opf'] or 'нет данных'}\n"
+        f"ОКВЭД: {offer['supplier_okved'] or 'нет данных'}\n"
+        f"Дата регистрации: {offer['supplier_reg_date'] or 'нет данных'}\n"
+        f"Регион: {offer['supplier_region'] or 'нет данных'}"
+    )
+
+
 @dp.message(F.text.in_(set(AI_ACTIONS)))
 async def start_ai(message: Message, state: FSMContext):
     mode = AI_ACTIONS[message.text]
@@ -650,9 +676,10 @@ async def process_ai(message: Message, state: FSMContext):
                 f"По сохранённым ценам в рублях\n"
                 f"А · №{a['id']} · {a['supplier_name']} · {a['price_rub']:.2f} ₽\n"
                 f"Б · №{b['id']} · {b['supplier_name']} · {b['price_rub']:.2f} ₽\n"
-                f"{verdict}"
+                f"{verdict}\nСтатусы по сохранённым данным DaData:\n"
+                f"А — {supplier_status(a)} · Б — {supplier_status(b)}"
             )
-            source = f"А\n{source}\nБ\n{conditions(b)}"
+            source = f"{verdict}\n\n{comparison_block('А', a)}\n\n{comparison_block('Б', b)}"
 
     limit = 300 if mode == "term" else 1200 if mode == "style" else 2500
     if not source or len(source) > limit:
