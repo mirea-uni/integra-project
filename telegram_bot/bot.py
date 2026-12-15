@@ -1,4 +1,3 @@
-
 import asyncio
 import os
 
@@ -9,7 +8,8 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from dotenv import load_dotenv
 from integrations.dadata_client import find_company
-from integrations.cbr_client import get_rub_rate
+from integrations.cbr_client import get_rub_rate_info
+from integrations.db import ensure_user, get_user_offers, save_offer
 from decimal import Decimal
 
 load_dotenv()
@@ -65,6 +65,14 @@ class UploadForm(StatesGroup):
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
+
+    # Регистрируем пользователя в базе (если ещё нет — создаст, если есть — обновит ник/имя)
+    await ensure_user(
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        first_name=message.from_user.first_name,
+    )
+
     await message.answer(
         "Здравствуйте!\n"
         "Добро пожаловать в бот сравнения "
@@ -232,33 +240,51 @@ async def get_delivery(message: Message, state: FSMContext):
 
 
 @dp.message(OfferForm.payment, F.text)
-@dp.message(OfferForm.payment, F.text)
 async def get_payment(message: Message, state: FSMContext):
     await state.update_data(payment=message.text)
     data = await state.get_data()
 
-    rate = await get_rub_rate(data["currency"])
+    # Курс ЦБ: для RUB вернёт rate=1 и rate_id=None
+    rate_info = await get_rub_rate_info(data["currency"])
 
-    if rate is None:
+    if rate_info is None:
         await message.answer(
             "Не удалось получить курс валюты. Попробуйте позже."
         )
         return
 
-    price_rub = (
-        Decimal(str(data["price"])) * rate
-    ).quantize(Decimal("0.01"))
+    price = Decimal(str(data["price"]))
+    price_rub = (price * rate_info["rate"]).quantize(Decimal("0.01"))
+
+    # Пользователь (на случай, если он не нажимал /start в этот раз)
+    user_id = await ensure_user(
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        first_name=message.from_user.first_name,
+    )
+
+    # Сохраняем предложение в app.offers
+    offer_id = await save_offer(
+        user_id=user_id,
+        supplier_id=data["supplier_id"],
+        rate_id=rate_info["rate_id"],
+        price=price,
+        currency=data["currency"],
+        price_rub=price_rub,
+        delivery=data["delivery"],
+        payment=data["payment"],
+    )
 
     await message.answer(
-        "Данные предложения:\n\n"
+        "✅ Предложение сохранено!\n\n"
+        f"№{offer_id}\n"
         f"Организация: {data['supplier_name']}\n"
         f"ИНН: {data['inn']}\n"
         f"Стоимость: {data['price']:.2f} {data['currency']}\n"
-        f"Курс валюты: {rate}\n"
+        f"Курс ЦБ РФ: {rate_info['rate']}\n"
         f"Стоимость в рублях: {price_rub:.2f} RUB\n"
         f"Срок поставки: {data['delivery']}\n"
-        f"Условия оплаты: {data['payment']}\n\n"
-        "Данные введены. Сохранение пока не подключено.",
+        f"Условия оплаты: {data['payment']}",
         reply_markup=main_keyboard
     )
 
@@ -267,11 +293,26 @@ async def get_payment(message: Message, state: FSMContext):
 # Просмотр предложений
 @dp.message(F.text == "📋 Мои предложения")
 async def show_offers(message: Message):
-    await message.answer(
-        "Просмотр коммерческих предложений.\n"
-        "Подключение к базе данных пока не выполнено.",
-        reply_markup=main_keyboard
-    )
+    offers = await get_user_offers(message.from_user.id)
+
+    if not offers:
+        await message.answer(
+            "У вас пока нет сохранённых предложений.",
+            reply_markup=main_keyboard
+        )
+        return
+
+    lines = ["📋 Ваши предложения:"]
+    for o in offers:
+        lines.append(
+            f"\n№{o['id']} · {o['created_at'].strftime('%d.%m.%Y')}\n"
+            f"{o['supplier_name']}\n"
+            f"Цена: {o['price']} {o['currency']} "
+            f"({o['price_rub']} RUB)\n"
+            f"Срок: {o['delivery']} · Оплата: {o['payment']}"
+        )
+
+    await message.answer("\n".join(lines), reply_markup=main_keyboard)
 
 
 # Сравнение предложений
