@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
@@ -10,6 +11,7 @@ from dotenv import load_dotenv
 from integrations.dadata_client import find_company
 from integrations.cbr_client import get_rub_rate_info
 from integrations.db import ensure_user, get_user_offers, save_offer
+from integrations.ollama import ask, AIError
 from decimal import Decimal
 from io import BytesIO
 from openpyxl import Workbook
@@ -25,6 +27,13 @@ load_dotenv()
 bot = Bot(token=os.environ["BOT_TOKEN"])
 dp = Dispatcher()
 
+AI_ACTIONS = {
+    "✍️ Деловой стиль": "style",
+    "📝 Выжимка": "summary",
+    "📖 Объяснить термин": "term",
+    "📊 Сравнить предложения": "compare",
+}
+
 # Главное меню
 main_keyboard = ReplyKeyboardMarkup(
     keyboard=[
@@ -32,6 +41,8 @@ main_keyboard = ReplyKeyboardMarkup(
         [KeyboardButton(text="📎 Загрузить КП")],
         [KeyboardButton(text="📋 Мои предложения")],
         [KeyboardButton(text="📊 Сравнить предложения")],
+        [KeyboardButton(text="✍️ Деловой стиль"), KeyboardButton(text="📝 Выжимка")],
+        [KeyboardButton(text="📖 Объяснить термин")],
         [KeyboardButton(text="📈 Статистика")],
 	[KeyboardButton(text="📥 Скачать Excel")],
 	[KeyboardButton(text="📊 График цен")]
@@ -81,6 +92,10 @@ class UploadForm(StatesGroup):
     document = State()
 
 
+class AIForm(StatesGroup):
+    source = State()
+
+
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
@@ -105,7 +120,7 @@ async def start(message: Message, state: FSMContext):
 async def cancel_offer(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "Ввод предложения отменён.",
+        "Действие отменено.",
         reply_markup=main_keyboard
     )
 
@@ -574,14 +589,83 @@ async def show_price_chart(message: Message):
         reply_markup=main_keyboard
     )
 
-# Сравнение предложений
-@dp.message(F.text == "📊 Сравнить предложения")
-async def compare_offers(message: Message):
-    await message.answer(
-        "Сравнение коммерческих предложений.\n"
-        "Модуль сравнения пока не подключен.",
-        reply_markup=main_keyboard
-    )
+def conditions(offer):
+    return f"Поставка: {offer['delivery']}\nОплата: {offer['payment']}"
+
+
+@dp.message(F.text.in_(set(AI_ACTIONS)))
+async def start_ai(message: Message, state: FSMContext):
+    mode = AI_ACTIONS[message.text]
+    hint = "Пришлите условия текстом или укажите номер сохранённого КП, например №12."
+    if mode == "term":
+        hint = "Пришлите термин или фразу, например «отсрочка платежа»."
+    elif mode == "compare":
+        offers = await get_user_offers(message.from_user.id)
+        if len(offers) < 2:
+            await message.answer("Для сравнения добавьте хотя бы два КП.", reply_markup=main_keyboard)
+            return
+        hint = "Введите два номера через пробел, например 12 15. Последние КП:\n"
+        hint += "\n".join(
+            f"№{o['id']} · {o['supplier_name'][:45]} · {o['price_rub']:.2f} ₽"
+            for o in offers[:10]
+        )
+        if len(offers) > 10:
+            hint += "\nМожно указать и другие номера из «Мои предложения»."
+    await state.set_state(AIForm.source)
+    await state.update_data(mode=mode)
+    await message.answer(hint, reply_markup=cancel_keyboard)
+
+
+@dp.message(AIForm.source, F.text)
+async def process_ai(message: Message, state: FSMContext):
+    mode = (await state.get_data())["mode"]
+    source = message.text.strip()
+    if mode == "compare":
+        match = re.fullmatch(r"№?\s*(\d+)\s+№?\s*(\d+)", source)
+        if not match or match[1] == match[2]:
+            await message.answer("Введите два разных номера через пробел, например 12 15.")
+            return
+    elif mode != "term" and source.startswith("№"):
+        match = re.fullmatch(r"№\s*(\d+)", source)
+        if not match:
+            await message.answer("Укажите один номер в формате №12.")
+            return
+    else:
+        match = None
+
+    if match:
+        offers = {str(o["id"]): o for o in await get_user_offers(message.from_user.id)}
+        if any(key not in offers for key in match.groups()):
+            await message.answer("КП с таким номером нет в вашем списке. Проверьте номера.")
+            return
+        a = offers[match[1]]
+        source = conditions(a)
+        if mode == "compare":
+            b = offers[match[2]]
+            delta = a["price_rub"] - b["price_rub"]
+            verdict = "Цены равны." if not delta else (
+                f"КП {'А' if delta < 0 else 'Б'} дешевле на {abs(delta):.2f} ₽."
+            )
+            await message.answer(
+                f"По сохранённым ценам в рублях\n"
+                f"А · №{a['id']} · {a['supplier_name']} · {a['price_rub']:.2f} ₽\n"
+                f"Б · №{b['id']} · {b['supplier_name']} · {b['price_rub']:.2f} ₽\n"
+                f"{verdict}"
+            )
+            source = f"А\n{source}\nБ\n{conditions(b)}"
+
+    limit = 300 if mode == "term" else 1200 if mode == "style" else 2500
+    if not source or len(source) > limit:
+        await message.answer(f"Нужен текст от 1 до {limit} символов. Выберите более короткий фрагмент.")
+        return
+    await state.clear()
+    await message.answer("Готовлю ответ ИИ…", reply_markup=main_keyboard)
+    try:
+        result = await ask(mode, source)
+    except AIError as exc:
+        await message.answer(str(exc))
+        return
+    await message.answer(f"🤖 Ответ ИИ · проверьте перед использованием\n\n{result}")
 
 
 
