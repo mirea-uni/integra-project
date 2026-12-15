@@ -11,6 +11,14 @@ from integrations.dadata_client import find_company
 from integrations.cbr_client import get_rub_rate_info
 from integrations.db import ensure_user, get_user_offers, save_offer
 from decimal import Decimal
+from io import BytesIO
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from aiogram.types import BufferedInputFile
+from matplotlib.figure import Figure
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.patches import FancyBboxPatch
+from matplotlib.ticker import FuncFormatter
 
 load_dotenv()
 
@@ -23,7 +31,10 @@ main_keyboard = ReplyKeyboardMarkup(
         [KeyboardButton(text="➕ Добавить предложение")],
         [KeyboardButton(text="📎 Загрузить КП")],
         [KeyboardButton(text="📋 Мои предложения")],
-        [KeyboardButton(text="📊 Сравнить предложения")]
+        [KeyboardButton(text="📊 Сравнить предложения")],
+        [KeyboardButton(text="📈 Статистика")],
+	[KeyboardButton(text="📥 Скачать Excel")],
+	[KeyboardButton(text="📊 График цен")]
     ],
     resize_keyboard=True
 )
@@ -35,6 +46,13 @@ consent_keyboard = ReplyKeyboardMarkup(
     ],
     resize_keyboard=True
 )
+# Кнопка отмены ввода
+cancel_keyboard = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="❌ Отмена")]
+    ],
+    resize_keyboard=True
+)
 # Выбор валюты
 currency_keyboard = ReplyKeyboardMarkup(
     keyboard=[
@@ -42,7 +60,8 @@ currency_keyboard = ReplyKeyboardMarkup(
             KeyboardButton(text="RUB"),
             KeyboardButton(text="USD"),
             KeyboardButton(text="EUR")
-        ]
+        ],
+        [KeyboardButton(text="❌ Отмена")]
     ],
     resize_keyboard=True
 )
@@ -81,12 +100,24 @@ async def start(message: Message, state: FSMContext):
         reply_markup=main_keyboard
     )
 
+# Отмена ввода предложения
+@dp.message(F.text == "❌ Отмена")
+async def cancel_offer(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "Ввод предложения отменён.",
+        reply_markup=main_keyboard
+    )
+
 
 @dp.message(F.text == "➕ Добавить предложение")
 async def add_offer(message: Message, state: FSMContext):
     await state.clear()
     await state.set_state(OfferForm.inn)
-    await message.answer("Введите ИНН поставщика:")
+    await message.answer(
+        "Введите ИНН поставщика:",
+        reply_markup=cancel_keyboard
+    )
 
 # Загрузка коммерческого предложения
 @dp.message(F.text == "📎 Загрузить КП")
@@ -228,7 +259,7 @@ async def get_currency(message: Message, state: FSMContext):
     await state.set_state(OfferForm.delivery)
     await message.answer(
         "Введите срок поставки:",
-        reply_markup=main_keyboard
+        reply_markup=cancel_keyboard
     )
 
 
@@ -314,6 +345,234 @@ async def show_offers(message: Message):
 
     await message.answer("\n".join(lines), reply_markup=main_keyboard)
 
+# Статистика предложений
+@dp.message(F.text == "📈 Статистика")
+async def show_statistics(message: Message):
+    offers = await get_user_offers(message.from_user.id)
+
+    if not offers:
+        await message.answer(
+            "У вас пока нет сохранённых предложений.",
+            reply_markup=main_keyboard
+        )
+        return
+
+    prices = [o["price_rub"] for o in offers]
+
+    min_price = min(prices)
+    max_price = max(prices)
+    avg_price = sum(prices) / len(prices)
+
+    best_offer = min(offers, key=lambda o: o["price_rub"])
+    savings = max_price - min_price
+
+    await message.answer(
+        "📈 Статистика предложений\n\n"
+        f"📋 Количество: {len(offers)}\n"
+        f"📉 Минимальная цена: {min_price:.2f} ₽\n"
+        f"📈 Максимальная цена: {max_price:.2f} ₽\n"
+        f"💰 Средняя цена: {avg_price:.2f} ₽\n\n"
+        f"🏆 Самое дешёвое предложение:\n"
+        f"{best_offer['supplier_name']}\n\n"
+        f"💵 Разница в ценах: {savings:.2f} ₽",
+        reply_markup=main_keyboard
+    )
+
+# Экспорт предложений в Excel
+@dp.message(F.text == "📥 Скачать Excel")
+async def export_excel(message: Message):
+    offers = await get_user_offers(message.from_user.id)
+
+    if not offers:
+        await message.answer(
+            "У вас пока нет сохранённых предложений.",
+            reply_markup=main_keyboard
+        )
+        return
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Коммерческие предложения"
+
+    headers = [
+        "№",
+        "Поставщик",
+        "Цена",
+        "Валюта",
+        "Цена в рублях",
+        "Срок поставки",
+        "Условия оплаты",
+        "Дата"
+    ]
+
+    ws.append(headers)
+
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill(
+            fill_type="solid",
+            fgColor="1F4E78"
+        )
+        cell.alignment = Alignment(horizontal="center")
+
+    sorted_offers = sorted(
+        offers,
+        key=lambda o: o["price_rub"]
+    )
+
+    for o in sorted_offers:
+        ws.append([
+            o["id"],
+            o["supplier_name"],
+            o["price"],
+            o["currency"],
+            o["price_rub"],
+            o["delivery"],
+            o["payment"],
+            o["created_at"].strftime("%d.%m.%Y")
+        ])
+
+        for cell in ws[ws.max_row]:
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
+
+        ws.cell(ws.max_row, 3).number_format = "#,##0.00"
+        ws.cell(ws.max_row, 5).number_format = "#,##0.00"
+
+    widths = [10, 40, 18, 12, 20, 22, 35, 15]
+
+    for column, width in zip("ABCDEFGH", widths):
+        ws.column_dimensions[column].width = width
+
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+
+    buffer = BytesIO()
+    wb.save(buffer)
+
+    document = BufferedInputFile(
+        buffer.getvalue(),
+        filename="commercial_offers.xlsx"
+    )
+
+    await message.answer_document(
+        document,
+        caption="📊 Ваш отчёт по коммерческим предложениям.",
+        reply_markup=main_keyboard
+    )
+
+# График цен предложений
+@dp.message(F.text == "📊 График цен")
+async def show_price_chart(message: Message):
+    offers = await get_user_offers(message.from_user.id)
+
+    if not offers:
+        await message.answer(
+            "У вас пока нет сохранённых предложений.",
+            reply_markup=main_keyboard
+        )
+        return
+
+    sorted_offers = sorted(
+        offers, key=lambda o: o["price_rub"]
+    )[:10]
+
+    names = [
+        f"№{o['id']}  {o['supplier_name'][:35]}"
+        for o in sorted_offers
+    ]
+
+    prices = [
+        float(o["price_rub"])
+        for o in sorted_offers
+    ]
+
+    max_price = max(prices)
+
+    fig = Figure(
+        figsize=(11, max(3.5, len(names) * 0.7 + 2)),
+        facecolor="white"
+    )
+
+    ax = fig.add_subplot(111)
+    ax.set_facecolor("white")
+
+    for i, price in enumerate(prices):
+        color = "#059669" if price == min(prices) else "#334E68"
+
+        bar = FancyBboxPatch(
+            (0, i - 0.19),
+            price,
+            0.38,
+            boxstyle="round,pad=0,rounding_size=0.15",
+            mutation_aspect=1 / max(max_price, 1),
+            facecolor=color,
+            edgecolor="none"
+        )
+
+        ax.add_patch(bar)
+
+        label = f"{price:,.2f}".replace(",", " ").replace(".", ",")
+
+        ax.text(
+            price + max_price * 0.025,
+            i,
+            f"{label} ₽",
+            va="center",
+            fontsize=11,
+            fontweight="bold",
+            color="#1E293B"
+        )
+
+    ax.set_yticks(range(len(names)))
+    ax.set_yticklabels(names, fontsize=11, color="#334155")
+
+    ax.set_ylim(-0.6, len(names) - 0.4)
+    ax.invert_yaxis()
+    ax.set_xlim(0, max(max_price, 1) * 1.4)
+
+    ax.set_title(
+        "Сравнение цен поставщиков",
+        loc="left",
+        fontsize=18,
+        fontweight="bold",
+        color="#0F172A",
+        pad=24
+    )
+
+    ax.xaxis.set_major_formatter(
+        FuncFormatter(lambda x, _: f"{x:,.0f}".replace(",", " "))
+    )
+
+    ax.grid(axis="x", color="#E2E8F0", linewidth=0.8)
+    ax.set_axisbelow(True)
+
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+
+    ax.tick_params(axis="both", length=0, colors="#64748B")
+    ax.set_xlabel("Стоимость, ₽", color="#64748B", labelpad=12)
+
+    fig.tight_layout(pad=2)
+
+    buffer = BytesIO()
+    FigureCanvasAgg(fig).print_png(buffer)
+
+    photo = BufferedInputFile(
+        buffer.getvalue(),
+        filename="price_chart.png"
+    )
+
+    await message.answer_photo(
+        photo,
+        caption=(
+            "📊 Сравнение цен поставщиков\n\n"
+   	      "🟩 Минимальная цена\n"
+    	           "🟦 Остальные предложения\n\n"
+   	      "До 10 самых дешёвых предложений."
+        ),
+        reply_markup=main_keyboard
+    )
 
 # Сравнение предложений
 @dp.message(F.text == "📊 Сравнить предложения")
