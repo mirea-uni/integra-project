@@ -32,7 +32,10 @@ async def log_integration(
     status: str,
     error_message: str | None = None,
 ) -> None:
-    """Пишет одну запись в tech.integration_log о каждом обращении к внешнему сервису."""
+    """Пишет одну запись в tech.integration_log о каждом обращении к внешнему сервису.
+
+    Подходит для DaData, ЦБ РФ и ИИ (service: 'dadata', 'cbr', 'ollama').
+    """
     pool = await get_pool()
     async with pool.acquire() as conn:
         await conn.execute(
@@ -111,13 +114,26 @@ async def save_offer(
 
 
 async def get_user_offers(telegram_id: int) -> list[asyncpg.Record]:
-    """Возвращает все предложения пользователя (свежие первыми) для «📋 Мои предложения»."""
+    """Возвращает все предложения пользователя (свежие первыми) для «📋 Мои предложения».
+
+    В каждой записи, помимо полей предложения, есть профиль поставщика из DaData:
+    supplier_status (ACTIVE/LIQUIDATED/...), supplier_opf, supplier_okved,
+    supplier_reg_date, supplier_region, supplier_director.
+    Их можно передавать в ИИ для оценки надёжности поставщика.
+    """
     pool = await get_pool()
     async with pool.acquire() as conn:
         return await conn.fetch(
             """
-            SELECT o.id, s.name AS supplier_name, o.price, o.currency,
-                   o.price_rub, o.delivery, o.payment, o.created_at
+            SELECT o.id, o.price, o.currency, o.price_rub,
+                   o.delivery, o.payment, o.created_at,
+                   s.name  AS supplier_name,
+                   s.status      AS supplier_status,
+                   s.opf         AS supplier_opf,
+                   s.okved       AS supplier_okved,
+                   s.reg_date    AS supplier_reg_date,
+                   s.region      AS supplier_region,
+                   s.director    AS supplier_director
             FROM app.offers o
             JOIN app.users u     ON u.id = o.user_id
             JOIN raw.suppliers s ON s.id = o.supplier_id
