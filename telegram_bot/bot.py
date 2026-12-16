@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 from integrations.dadata_client import find_company
 from integrations.cbr_client import get_rub_rate_info
 from integrations.db import ensure_user, get_user_offers, save_offer
-from integrations.ollama import ask, AIError
+from integrations.polza import ask, AIError
 from decimal import Decimal
 from io import BytesIO
 from openpyxl import Workbook

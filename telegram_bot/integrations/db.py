@@ -35,7 +35,7 @@ async def log_integration(
 ) -> None:
     """Пишет одну запись в tech.integration_log о каждом обращении к внешнему сервису.
 
-    Подходит для DaData, ЦБ РФ и ИИ (service: 'dadata', 'cbr', 'ollama').
+    Подходит для DaData, ЦБ РФ и ИИ (service: 'dadata', 'cbr', 'polza').
     """
     pool = await get_pool()
     async with pool.acquire() as conn:

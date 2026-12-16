@@ -7,12 +7,12 @@ import httpx
 with patch.dict(os.environ, BOT_TOKEN="123456:mock"):
     import bot
 
-from integrations.ollama import ask, AIError
+from integrations.polza import ask, AIError
 
 
 class AITests(IsolatedAsyncioTestCase):
-    @patch.dict(os.environ, OLLAMA_TOKEN="test")
-    @patch("integrations.ollama.log_integration")
+    @patch.dict(os.environ, POLZA_API_KEY="test", POLZA_MODEL="")
+    @patch("integrations.polza.log_integration")
     @patch("httpx.AsyncClient.post")
     async def test_request(self, post, log):
         post.return_value = httpx.Response(
@@ -20,17 +20,22 @@ class AITests(IsolatedAsyncioTestCase):
             json={"choices": [{"message": {"content": "1. Поставка за 5 дней"}}]},
         )
         self.assertEqual(await ask("summary", "5 дней"), "• Поставка за 5 дней")
-        log.assert_awaited_once_with("ollama", "summary: 6 симв.", "success", None)
+        log.assert_awaited_once_with("polza", "summary: 6 симв.", "success", None)
         payload = post.await_args.kwargs["json"]
-        self.assertEqual(payload["reasoning_effort"], "none")
+        self.assertEqual(post.await_args.args[0], "https://polza.ai/api/v1/chat/completions")
+        self.assertEqual(post.await_args.kwargs["headers"]["Authorization"], "Bearer test")
+        self.assertEqual(payload["model"], "openai/gpt-4.1-mini")
+        self.assertNotIn("reasoning_effort", payload)
         self.assertIs(payload["stream"], False)
         with self.assertRaises(AIError):
             await ask("style", "7 дней")
-        self.assertEqual(log.await_args.args[:3], ("ollama", "style: 6 симв.", "error"))
+        self.assertEqual(log.await_args.args[:3], ("polza", "style: 6 симв.", "error"))
         post.side_effect = httpx.ReadTimeout("x" * 400)
+        os.environ["POLZA_MODEL"] = "provider/custom"
         with self.assertRaises(AIError):
             await ask("term", "аванс")
-        log.assert_awaited_with("ollama", "term: 5 симв.", "error", "x" * 300)
+        self.assertEqual(post.await_args.kwargs["json"]["model"], "provider/custom")
+        log.assert_awaited_with("polza", "term: 5 симв.", "error", "x" * 300)
         self.assertEqual(log.await_count, 3)
 
     @patch("bot.ask", return_value="Ответ")

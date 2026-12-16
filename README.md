@@ -17,7 +17,11 @@ Copy-Item telegram_bot/.env.example telegram_bot/.env
 
 В `telegram_bot/.env` укажите `DB_DSN` для этой же базы, `BOT_TOKEN`
 для Telegram и `DADATA_TOKEN` для поиска поставщиков. Для функций ИИ
-также потребуется `OLLAMA_TOKEN`.
+укажите ключ Polza.ai в `POLZA_API_KEY` без префикса Bearer.
+Бот обращается к `https://polza.ai/api/v1/chat/completions`.
+По умолчанию используется `openai/gpt-4.1-mini`. Для смены модели задайте
+`POLZA_MODEL` с идентификатором из каталога Polza.ai и перезапустите бота.
+В журнале `tech.integration_log` эти запросы отмечаются как `polza`.
 
 ```powershell
 python telegram_bot/bot.py
