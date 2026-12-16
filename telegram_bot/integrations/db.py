@@ -4,6 +4,7 @@
 Таблицы лежат в схемах raw, app, tech — см. документ «Структура хранения данных».
 """
 import os
+from datetime import date
 
 import asyncpg
 
@@ -184,18 +185,18 @@ async def save_supplier(s: dict) -> int:
 # Курсы валют (схема raw) — кэш курсов ЦБ РФ
 # ---------------------------------------------------------------------------
 
-async def get_latest_rate(currency: str) -> asyncpg.Record | None:
-    """Возвращает самый свежий известный курс для валюты (любой даты)."""
+async def get_latest_rate(currency: str, on_date: date | None = None) -> asyncpg.Record | None:
+    """Возвращает последний известный курс не позднее указанной даты."""
     pool = await get_pool()
     async with pool.acquire() as conn:
         return await conn.fetchrow(
             """
             SELECT * FROM raw.currency_rates
-            WHERE currency = $1
+            WHERE currency = $1 AND ($2::date IS NULL OR rate_date <= $2)
             ORDER BY rate_date DESC
             LIMIT 1
             """,
-            currency,
+            currency, on_date,
         )
 
 

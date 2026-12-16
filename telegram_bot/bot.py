@@ -7,6 +7,7 @@ from aiogram.filters import CommandStart
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from dotenv import load_dotenv
 from integrations.dadata_client import find_company
 from integrations.cbr_client import get_rub_rate_info
@@ -25,7 +26,7 @@ from matplotlib.ticker import FuncFormatter
 load_dotenv()
 
 bot = Bot(token=os.environ["BOT_TOKEN"])
-dp = Dispatcher()
+dp = Dispatcher(events_isolation=SimpleEventIsolation())
 
 AI_ACTIONS = {
     "✍️ Деловой стиль": "style",
@@ -321,20 +322,25 @@ async def get_payment(message: Message, state: FSMContext):
         payment=data["payment"],
     )
 
+    await state.clear()
     await message.answer(
-        "✅ Предложение сохранено!\n\n"
-        f"№{offer_id}\n"
-        f"Организация: {data['supplier_name']}\n"
-        f"ИНН: {data['inn']}\n"
-        f"Стоимость: {data['price']:.2f} {data['currency']}\n"
-        f"Курс ЦБ РФ: {rate_info['rate']}\n"
-        f"Стоимость в рублях: {price_rub:.2f} RUB\n"
-        f"Срок поставки: {data['delivery']}\n"
-        f"Условия оплаты: {data['payment']}",
+        f"✅ Предложение №{offer_id} сохранено. Стоимость: {price_rub:.2f} RUB.",
         reply_markup=main_keyboard
     )
 
-    await state.clear()
+
+def offer_pages(blocks, limit=4096):
+    page = "📋 Ваши предложения:"
+    for block in blocks:
+        if len(page) + 2 + len(block) <= limit:
+            page += "\n\n" + block
+            continue
+        yield page
+        for start in range(0, len(block), limit):
+            page = block[start:start + limit]
+            if start + limit < len(block):
+                yield page
+    yield page
 
 # Просмотр предложений
 @dp.message(F.text == "📋 Мои предложения")
@@ -348,17 +354,16 @@ async def show_offers(message: Message):
         )
         return
 
-    lines = ["📋 Ваши предложения:"]
-    for o in offers:
-        lines.append(
-            f"\n№{o['id']} · {o['created_at'].strftime('%d.%m.%Y')}\n"
-            f"{o['supplier_name']}\n"
-            f"Цена: {o['price']} {o['currency']} "
-            f"({o['price_rub']} RUB)\n"
-            f"Срок: {o['delivery']} · Оплата: {o['payment']}"
-        )
-
-    await message.answer("\n".join(lines), reply_markup=main_keyboard)
+    blocks = (
+        f"№{o['id']} · {o['created_at'].strftime('%d.%m.%Y')}\n"
+        f"{o['supplier_name']}\n"
+        f"Цена: {o['price']} {o['currency']} "
+        f"({o['price_rub']} RUB)\n"
+        f"Срок: {o['delivery']} · Оплата: {o['payment']}"
+        for o in offers
+    )
+    for page in offer_pages(blocks):
+        await message.answer(page, reply_markup=main_keyboard)
 
 # Статистика предложений
 @dp.message(F.text == "📈 Статистика")

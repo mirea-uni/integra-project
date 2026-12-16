@@ -61,16 +61,20 @@ async def _resolve_rate(currency: str, on_date: date | None) -> dict | None:
     today = on_date or date.today()
 
     # 1. Смотрим, что уже есть в базе
-    cached = await get_latest_rate(currency)
-    if cached is not None and (today - cached["rate_date"]).days <= MAX_RATE_AGE_DAYS:
+    cached = await get_latest_rate(currency, today)
+    max_age = MAX_RATE_AGE_DAYS if on_date is None else 0
+    if cached is not None and (today - cached["rate_date"]).days <= max_age:
         return {"rate": cached["rate"], "rate_id": cached["id"]}
 
     # 2. Запрашиваем свежий XML у ЦБ РФ
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT, headers=HEADERS) as client:
-            response = await client.get(API_URL)
+            response = await client.get(API_URL, params={"date_req": today.strftime("%d/%m/%Y")})
         response.raise_for_status()
         root = ET.fromstring(response.content)
+        xml_date = datetime.strptime(root.attrib["Date"], "%d.%m.%Y").date()
+        if xml_date > today:
+            raise ValueError("ЦБ вернул курс позднее запрошенной даты")
     except Exception as exc:
         # Сервис недоступен — отдаём последний известный курс, но логируем ошибку
         await log_integration("cbr", f"курс {currency}", "error", str(exc)[:300])
@@ -79,11 +83,6 @@ async def _resolve_rate(currency: str, on_date: date | None) -> dict | None:
         return None
 
     # 3. Разбираем XML. В файле: дата + список валют с номиналом и значением
-    try:
-        xml_date = datetime.strptime(root.get("Date"), "%d.%m.%Y").date()
-    except Exception:
-        xml_date = today
-
     rates: dict[str, Decimal] = {}
     for valute in root.findall("Valute"):
         code = valute.findtext("CharCode")
