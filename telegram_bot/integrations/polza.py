@@ -39,9 +39,16 @@ class AIError(Exception):
 
 
 def numbers(text: str) -> Counter:
-    return Counter(re.findall(r"\d+(?:[.,]\d+)?%?", text.replace(" %", "%")))
-
-
+    text = re.sub(
+        r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))",
+        "",
+        text
+    )
+    text = re.sub(r"\s+%", "%", text)
+    return Counter(
+        n.replace(",", ".")
+        for n in re.findall(r"\d+(?:[.,]\d+)?%?", text)
+    )
 async def ask(mode: str, source: str) -> str:
     summary = f"{mode}: {len(source)} симв."
     try:
