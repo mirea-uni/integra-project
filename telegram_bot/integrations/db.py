@@ -2,11 +2,15 @@
 
 Строка подключения берётся из переменной окружения DB_DSN (файл .env).
 Таблицы лежат в схемах raw, app, tech — см. документ «Структура хранения данных».
+
+Часовой пояс: сервер БД работает в UTC, поэтому пул открывается с зоной
+Europe/Moscow — всё время пишется и читается сразу по Москве.
 """
 import os
 from datetime import date
 
 import asyncpg
+from asyncpg.exceptions import CheckViolationError, UniqueViolationError
 
 _pool: asyncpg.Pool | None = None
 
@@ -19,7 +23,12 @@ async def get_pool() -> asyncpg.Pool:
     """
     global _pool
     if _pool is None:
-        _pool = await asyncpg.create_pool(dsn=os.environ["DB_DSN"], min_size=1, max_size=5)
+        _pool = await asyncpg.create_pool(
+            dsn=os.environ["DB_DSN"],
+            min_size=1,
+            max_size=5,
+            server_settings={"timezone": "Europe/Moscow"},
+        )
     return _pool
 
 
@@ -32,19 +41,21 @@ async def log_integration(
     request_summary: str,
     status: str,
     error_message: str | None = None,
+    duration_ms: int | None = None,
 ) -> None:
     """Пишет одну запись в tech.integration_log о каждом обращении к внешнему сервису.
 
     Подходит для DaData, ЦБ РФ и ИИ (service: 'dadata', 'cbr', 'polza').
+    duration_ms — необязательный замер времени ответа сервиса.
     """
     pool = await get_pool()
     async with pool.acquire() as conn:
         await conn.execute(
             """
-            INSERT INTO tech.integration_log (service, request_summary, status, error_message)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO tech.integration_log (service, request_summary, status, error_message, duration_ms)
+            VALUES ($1, $2, $3, $4, $5)
             """,
-            service, request_summary, status, error_message,
+            service, request_summary, status, error_message, duration_ms,
         )
 
 
@@ -94,28 +105,49 @@ async def save_offer(
     price_rub,
     delivery: str,
     payment: str,
-) -> int:
-    """Сохраняет коммерческое предложение в app.offers. Возвращает id записи.
+) -> dict | None:
+    """Сохраняет коммерческое предложение. Возвращает {"id", "number"} или None.
 
+    number — номер предложения в списке пользователя (1, 2, 3...), у каждого
+    пользователя нумерация своя. Возвращается None, только если база отклонила
+    запись (защита CHECK: цена должна быть больше нуля) — это баг в коде выше,
+    пользователю показывается нейтральное сообщение.
     rate_id = None, только если валюта RUB (пересчёт не нужен).
     """
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            INSERT INTO app.offers
-                (user_id, supplier_id, rate_id, price, currency, price_rub, delivery, payment)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            RETURNING id
-            """,
-            user_id, supplier_id, rate_id, price, currency, price_rub,
-            delivery, payment,
-        )
-        return row["id"]
+    for attempt in range(2):
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT COALESCE(MAX(number), 0) + 1 AS next_number "
+                    "FROM app.offers WHERE user_id = $1",
+                    user_id,
+                )
+                try:
+                    saved = await conn.fetchrow(
+                        """
+                        INSERT INTO app.offers
+                            (user_id, supplier_id, rate_id, price, currency,
+                             price_rub, delivery, payment, number)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                        RETURNING id, number
+                        """,
+                        user_id, supplier_id, rate_id, price, currency,
+                        price_rub, delivery, payment, row["next_number"],
+                    )
+                except UniqueViolationError:
+                    # Два одновременных сохранения от одного пользователя —
+                    # крайне редко; повторяем один раз, пересчитав номер.
+                    if attempt == 0:
+                        continue
+                    raise
+                except CheckViolationError:
+                    return None
+                return dict(saved)
 
 
 async def get_user_offers(telegram_id: int) -> list[asyncpg.Record]:
-    """Возвращает все предложения пользователя (свежие первыми) для «📋 Мои предложения».
+    """Возвращает предложения пользователя (не удалённые, не более 50, свежие первыми).
 
     В каждой записи, помимо полей предложения, есть профиль поставщика из DaData:
     supplier_status (ACTIVE/LIQUIDATED/...), supplier_opf, supplier_okved,
@@ -126,7 +158,7 @@ async def get_user_offers(telegram_id: int) -> list[asyncpg.Record]:
     async with pool.acquire() as conn:
         return await conn.fetch(
             """
-            SELECT o.id, o.price, o.currency, o.price_rub,
+            SELECT o.id, o.number, o.price, o.currency, o.price_rub,
                    o.delivery, o.payment, o.created_at,
                    s.name  AS supplier_name,
                    s.status      AS supplier_status,
@@ -138,11 +170,56 @@ async def get_user_offers(telegram_id: int) -> list[asyncpg.Record]:
             FROM app.offers o
             JOIN app.users u     ON u.id = o.user_id
             JOIN raw.suppliers s ON s.id = o.supplier_id
-            WHERE u.telegram_id = $1
-            ORDER BY o.created_at DESC
+            WHERE u.telegram_id = $1 AND o.is_deleted = FALSE
+            ORDER BY o.number DESC
+            LIMIT 50
             """,
             telegram_id,
         )
+
+
+async def get_offer_by_number(telegram_id: int, number: int) -> asyncpg.Record | None:
+    """Возвращает одно предложение пользователя по его номеру или None.
+
+    Учитываются только не удалённые предложения.
+    """
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        return await conn.fetchrow(
+            """
+            SELECT o.id, o.number, o.price, o.currency, o.price_rub,
+                   o.delivery, o.payment, o.created_at,
+                   s.name AS supplier_name
+            FROM app.offers o
+            JOIN app.users u     ON u.id = o.user_id
+            JOIN raw.suppliers s ON s.id = o.supplier_id
+            WHERE u.telegram_id = $1 AND o.number = $2 AND o.is_deleted = FALSE
+            """,
+            telegram_id, number,
+        )
+
+
+async def delete_offer(telegram_id: int, number: int) -> bool:
+    """Мягкое удаление: ставит флаг is_deleted, из базы не удаляет.
+
+    Возвращает True, если предложение с таким номером нашлось.
+    """
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        deleted_id = await conn.fetchval(
+            """
+            UPDATE app.offers o
+            SET is_deleted = TRUE, updated_at = now()
+            FROM app.users u
+            WHERE o.user_id = u.id
+              AND u.telegram_id = $1
+              AND o.number = $2
+              AND o.is_deleted = FALSE
+            RETURNING o.id
+            """,
+            telegram_id, number,
+        )
+        return deleted_id is not None
 
 
 # ---------------------------------------------------------------------------
@@ -159,7 +236,7 @@ async def get_supplier_by_inn(inn: str) -> asyncpg.Record | None:
 
 
 async def save_supplier(s: dict) -> int:
-    """Сохраняет поставщика в кэш. Если ИНН уже есть — не дублирует.
+    """Сохраняет поставщика в кэш. Если ИНН уже есть — обновляет данные.
 
     Возвращает id строки (существующей или новой).
     """
@@ -170,7 +247,18 @@ async def save_supplier(s: dict) -> int:
             INSERT INTO raw.suppliers
                 (inn, name, ogrn, kpp, opf, okved, status, reg_date, region, director, address)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-            ON CONFLICT (inn) DO NOTHING
+            ON CONFLICT (inn) DO UPDATE
+                SET name = EXCLUDED.name,
+                    ogrn = EXCLUDED.ogrn,
+                    kpp = EXCLUDED.kpp,
+                    opf = EXCLUDED.opf,
+                    okved = EXCLUDED.okved,
+                    status = EXCLUDED.status,
+                    reg_date = EXCLUDED.reg_date,
+                    region = EXCLUDED.region,
+                    director = EXCLUDED.director,
+                    address = EXCLUDED.address,
+                    updated_at = now()
             """,
             s["inn"], s["name"], s["ogrn"], s["kpp"], s["opf"], s["okved"],
             s["status"], s["reg_date"], s["region"], s["director"], s["address"],
