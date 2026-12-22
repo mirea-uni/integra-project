@@ -42,7 +42,7 @@ class AITests(IsolatedAsyncioTestCase):
     @patch("bot.get_user_offers")
     async def test_actions(self, offers, model):
         offers.return_value = [
-            dict(id=i, supplier_name="Фирма", price_rub=i * 100,
+            dict(id=i, number=i, supplier_name="Фирма", price_rub=i * 100,
                  supplier_status="LIQUIDATING" if i == 1 else "ACTIVE",
                  supplier_opf="ООО", supplier_okved="62.01",
                  supplier_region="Москва" if i == 1 else None,

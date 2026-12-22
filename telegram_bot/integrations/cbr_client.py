@@ -2,8 +2,6 @@
 
 Использование (для бэкендера):
 
-    from integrations.cbr_client import get_rub_rate, get_rub_rate_info
-
     rate = await get_rub_rate("USD")        # Decimal, например Decimal('82.7937')
     price_rub = price * rate
 
@@ -18,10 +16,11 @@
      ЦБ не дёргаем (в выходные и праздники новых курсов не выходит,
      действует последний официальный);
   2. иначе запрашиваем XML_daily.asp, сохраняем курсы за дату из XML;
-  3. любой исход пишем в tech.integration_log.
+  3. любой исход пишем в tech.integration_log (с замером времени).
 """
 from datetime import date, datetime
 from decimal import Decimal
+import time
 import xml.etree.ElementTree as ET
 
 import httpx
@@ -67,6 +66,7 @@ async def _resolve_rate(currency: str, on_date: date | None) -> dict | None:
         return {"rate": cached["rate"], "rate_id": cached["id"]}
 
     # 2. Запрашиваем свежий XML у ЦБ РФ
+    start = time.monotonic()
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT, headers=HEADERS) as client:
             response = await client.get(API_URL, params={"date_req": today.strftime("%d/%m/%Y")})
@@ -77,10 +77,13 @@ async def _resolve_rate(currency: str, on_date: date | None) -> dict | None:
             raise ValueError("ЦБ вернул курс позднее запрошенной даты")
     except Exception as exc:
         # Сервис недоступен — отдаём последний известный курс, но логируем ошибку
-        await log_integration("cbr", f"курс {currency}", "error", str(exc)[:300])
+        duration_ms = int((time.monotonic() - start) * 1000)
+        await log_integration("cbr", f"курс {currency}", "error", str(exc)[:300], duration_ms)
         if cached is not None:
             return {"rate": cached["rate"], "rate_id": cached["id"]}
         return None
+
+    duration_ms = int((time.monotonic() - start) * 1000)
 
     # 3. Разбираем XML. В файле: дата + список валют с номиналом и значением
     rates: dict[str, Decimal] = {}
@@ -95,7 +98,7 @@ async def _resolve_rate(currency: str, on_date: date | None) -> dict | None:
     rate_ids: dict[str, int] = {}
     for code, rate in rates.items():
         rate_ids[code] = await save_rate(code, rate, xml_date)
-    await log_integration("cbr", f"курсы за {xml_date}", "success", None)
+    await log_integration("cbr", f"курсы за {xml_date}", "success", None, duration_ms)
 
     # 5. Отдаём запрошенную валюту; если ЦБ её не торгует — последний известный
     if currency in rates:

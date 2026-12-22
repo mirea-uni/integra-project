@@ -20,12 +20,25 @@ class OfferTests(IsolatedAsyncioTestCase):
         message = Mock(answer=AsyncMock(side_effect=RuntimeError("send failed")))
         with (
             patch.object(bot, "ensure_user", return_value=2),
-            patch.object(bot, "save_offer", return_value=3) as save,
+            patch.object(bot, "save_offer", return_value={"id": 3, "number": 1}) as save,
             self.assertRaisesRegex(RuntimeError, "send failed"),
         ):
             await bot.get_payment(message, state)
         save.assert_awaited_once()
         state.clear.assert_awaited_once()
+
+    async def test_save_failure_message(self):
+        state = AsyncMock()
+        state.get_data.return_value = dict(price=12, currency="RUB", supplier_id=1,
+                                           delivery="today", payment="cash")
+        message = Mock(answer=AsyncMock())
+        with (
+            patch.object(bot, "ensure_user", return_value=2),
+            patch.object(bot, "save_offer", return_value=None),
+        ):
+            await bot.get_payment(message, state)
+        self.assertIn("Не удалось сохранить", message.answer.await_args.args[0])
+        state.clear.assert_not_awaited()
 
     def test_long_offer_pages_preserve_text(self):
         oversized = "🚚" * 8192
@@ -51,3 +64,31 @@ class OfferTests(IsolatedAsyncioTestCase):
         get.assert_awaited_once_with(cbr_client.API_URL, params={"date_req": "01/02/2024"})
         save.assert_awaited_once_with("USD", Decimal("90.12"), target)
         self.assertEqual(result, dict(rate=Decimal("90.12"), rate_id=2))
+
+    @patch("bot.get_offer_by_number")
+    @patch("bot.delete_offer")
+    async def test_delete_flow(self, delete, get_offer):
+        get_offer.return_value = dict(number=2, supplier_name="Фирма")
+
+        message = Mock(text="2", from_user=Mock(id=7), answer=AsyncMock())
+        state = AsyncMock()
+        await bot.delete_offer_choose(message, state)
+        state.update_data.assert_awaited_with(number=2)
+        state.set_state.assert_awaited_with(bot.DeleteForm.confirm)
+        self.assertIn("Удалить КП №2", message.answer.await_args.args[0])
+
+        confirm_message = Mock(from_user=Mock(id=7), answer=AsyncMock())
+        confirm_state = AsyncMock()
+        confirm_state.get_data.return_value = {"number": 2}
+        await bot.delete_offer_confirm(confirm_message, confirm_state)
+        delete.assert_awaited_once_with(7, 2)
+        self.assertIn("удалено", confirm_message.answer.await_args.args[0])
+
+    @patch("bot.get_offer_by_number")
+    async def test_delete_unknown_number(self, get_offer):
+        get_offer.return_value = None
+        message = Mock(text="99", from_user=Mock(id=7), answer=AsyncMock())
+        state = AsyncMock()
+        await bot.delete_offer_choose(message, state)
+        state.set_state.assert_not_awaited()
+        self.assertIn("нет в вашем списке", message.answer.await_args.args[0])
