@@ -9,9 +9,15 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from dotenv import load_dotenv
-from integrations.dadata_client import find_company
+from integrations.dadata_client import find_company, validate_inn
 from integrations.cbr_client import get_rub_rate_info
-from integrations.db import ensure_user, get_user_offers, save_offer
+from integrations.db import (
+    delete_offer,
+    ensure_user,
+    get_offer_by_number,
+    get_user_offers,
+    save_offer,
+)
 from integrations.polza import ask, AIError
 from decimal import Decimal
 from io import BytesIO
@@ -46,7 +52,8 @@ main_keyboard = ReplyKeyboardMarkup(
         [KeyboardButton(text="📖 Объяснить термин")],
         [KeyboardButton(text="📈 Статистика")],
 	[KeyboardButton(text="📥 Скачать Excel")],
-	[KeyboardButton(text="📊 График цен")]
+	[KeyboardButton(text="📊 График цен")],
+        [KeyboardButton(text="🗑 Удалить КП")]
     ],
     resize_keyboard=True
 )
@@ -61,6 +68,14 @@ consent_keyboard = ReplyKeyboardMarkup(
 # Кнопка отмены ввода
 cancel_keyboard = ReplyKeyboardMarkup(
     keyboard=[
+        [KeyboardButton(text="❌ Отмена")]
+    ],
+    resize_keyboard=True
+)
+# Подтверждение удаления предложения
+delete_keyboard = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="✅ Удалить")],
         [KeyboardButton(text="❌ Отмена")]
     ],
     resize_keyboard=True
@@ -91,6 +106,12 @@ class OfferForm(StatesGroup):
 class UploadForm(StatesGroup):
     consent = State()
     document = State()
+
+
+# Этапы удаления предложения
+class DeleteForm(StatesGroup):
+    number = State()
+    confirm = State()
 
 
 class AIForm(StatesGroup):
@@ -226,6 +247,10 @@ async def get_inn(message: Message, state: FSMContext):
         await message.answer("ИНН должен содержать 10 или 12 цифр.")
         return
 
+    if not validate_inn(inn):
+        await message.answer("ИНН недействителен — проверьте цифры.")
+        return
+
     company = await find_company(inn)
 
     if company is None:
@@ -254,7 +279,7 @@ async def get_price(message: Message, state: FSMContext):
             raise ValueError
 
     except ValueError:
-        await message.answer("Введите корректную стоимость.")
+        await message.answer("Введите корте кстоимость.")
         return
 
     await state.update_data(price=price)
@@ -311,7 +336,7 @@ async def get_payment(message: Message, state: FSMContext):
     )
 
     # Сохраняем предложение в app.offers
-    offer_id = await save_offer(
+    result = await save_offer(
         user_id=user_id,
         supplier_id=data["supplier_id"],
         rate_id=rate_info["rate_id"],
@@ -322,9 +347,15 @@ async def get_payment(message: Message, state: FSMContext):
         payment=data["payment"],
     )
 
+    if result is None:
+        await message.answer(
+            "Не удалось сохранить предложение. Попробуйте позже."
+        )
+        return
+
     await state.clear()
     await message.answer(
-        f"✅ Предложение №{offer_id} сохранено. Стоимость: {price_rub:.2f} RUB.",
+        f"✅ Предложение №{result['number']} сохранено. Стоимость: {price_rub:.2f} RUB.",
         reply_markup=main_keyboard
     )
 
@@ -355,7 +386,7 @@ async def show_offers(message: Message):
         return
 
     blocks = (
-        f"№{o['id']} · {o['created_at'].strftime('%d.%m.%Y')}\n"
+        f"№{o['number']} · {o['created_at'].strftime('%d.%m.%Y')}\n"
         f"{o['supplier_name']}\n"
         f"Цена: {o['price']} {o['currency']} "
         f"({o['price_rub']} RUB)\n"
@@ -364,6 +395,76 @@ async def show_offers(message: Message):
     )
     for page in offer_pages(blocks):
         await message.answer(page, reply_markup=main_keyboard)
+
+# Удаление предложения (мягкое: запись остаётся в базе с флагом is_deleted)
+@dp.message(F.text == "🗑 Удалить КП")
+async def delete_offer_start(message: Message, state: FSMContext):
+    await state.clear()
+
+    offers = await get_user_offers(message.from_user.id)
+    if not offers:
+        await message.answer(
+            "У вас пока нет сохранённых предложений.",
+            reply_markup=main_keyboard
+        )
+        return
+
+    await state.set_state(DeleteForm.number)
+    await message.answer(
+        "Введите номер предложения, которое нужно удалить:",
+        reply_markup=cancel_keyboard
+    )
+
+
+@dp.message(DeleteForm.number, F.text)
+async def delete_offer_choose(message: Message, state: FSMContext):
+    number = message.text.strip().lstrip("№").strip()
+
+    if not number.isdigit():
+        await message.answer("Введите номер цифрами, например 2.")
+        return
+
+    offer = await get_offer_by_number(message.from_user.id, int(number))
+    if offer is None:
+        await message.answer(
+            "КП с таким номером нет в вашем списке. "
+            "Проверьте номер в «📋 Мои предложения»."
+        )
+        return
+
+    await state.update_data(number=offer["number"])
+    await state.set_state(DeleteForm.confirm)
+    await message.answer(
+        f"Удалить КП №{offer['number']} · {offer['supplier_name']}?\n\n"
+        "Запись останется в базе, но скроется из списков и статистики.",
+        reply_markup=delete_keyboard
+    )
+
+
+@dp.message(DeleteForm.confirm, F.text == "✅ Удалить")
+async def delete_offer_confirm(message: Message, state: FSMContext):
+    data = await state.get_data()
+    deleted = await delete_offer(message.from_user.id, data["number"])
+    await state.clear()
+
+    if deleted:
+        await message.answer(
+            f"КП №{data['number']} удалено.",
+            reply_markup=main_keyboard
+        )
+    else:
+        await message.answer(
+            "Не удалось удалить предложение. Попробуйте позже.",
+            reply_markup=main_keyboard
+        )
+
+
+@dp.message(DeleteForm.confirm)
+async def delete_offer_check(message: Message):
+    await message.answer(
+        "Подтвердите удаление или отмените.",
+        reply_markup=delete_keyboard
+    )
 
 # Статистика предложений
 @dp.message(F.text == "📈 Статистика")
@@ -393,7 +494,7 @@ async def show_statistics(message: Message):
         f"📈 Максимальная цена: {max_price:.2f} ₽\n"
         f"💰 Средняя цена: {avg_price:.2f} ₽\n\n"
         f"🏆 Самое дешёвое предложение:\n"
-        f"{best_offer['supplier_name']}\n\n"
+        f"№{best_offer['number']} · {best_offer['supplier_name']}\n\n"
         f"💵 Разница в ценах: {savings:.2f} ₽",
         reply_markup=main_keyboard
     )
@@ -442,7 +543,7 @@ async def export_excel(message: Message):
 
     for o in sorted_offers:
         ws.append([
-            o["id"],
+            o["number"],
             o["supplier_name"],
             o["price"],
             o["currency"],
@@ -498,7 +599,7 @@ async def show_price_chart(message: Message):
     )[:10]
 
     names = [
-        f"№{o['id']}  {o['supplier_name'][:35]}"
+        f"№{o['number']}  {o['supplier_name'][:35]}"
         for o in sorted_offers
     ]
 
@@ -588,7 +689,7 @@ async def show_price_chart(message: Message):
         caption=(
             "📊 Сравнение цен поставщиков\n\n"
    	      "🟩 Минимальная цена\n"
-    	           "🟦 Остальные предложения\n\n"
+   	           "🟦 Остальные предложения\n\n"
    	      "До 10 самых дешёвых предложений."
         ),
         reply_markup=main_keyboard
@@ -637,7 +738,7 @@ async def start_ai(message: Message, state: FSMContext):
             return
         hint = "Введите два номера через пробел, например 12 15. Последние КП:\n"
         hint += "\n".join(
-            f"№{o['id']} · {o['supplier_name'][:45]} · {o['price_rub']:.2f} ₽"
+            f"№{o['number']} · {o['supplier_name'][:45]} · {o['price_rub']:.2f} ₽"
             for o in offers[:10]
         )
         if len(offers) > 10:
@@ -665,7 +766,7 @@ async def process_ai(message: Message, state: FSMContext):
         match = None
 
     if match:
-        offers = {str(o["id"]): o for o in await get_user_offers(message.from_user.id)}
+        offers = {str(o["number"]): o for o in await get_user_offers(message.from_user.id)}
         if any(key not in offers for key in match.groups()):
             await message.answer("КП с таким номером нет в вашем списке. Проверьте номера.")
             return
@@ -679,8 +780,8 @@ async def process_ai(message: Message, state: FSMContext):
             )
             await message.answer(
                 f"По сохранённым ценам в рублях\n"
-                f"А · №{a['id']} · {a['supplier_name']} · {a['price_rub']:.2f} ₽\n"
-                f"Б · №{b['id']} · {b['supplier_name']} · {b['price_rub']:.2f} ₽\n"
+                f"А · №{a['number']} · {a['supplier_name']} · {a['price_rub']:.2f} ₽\n"
+                f"Б · №{b['number']} · {b['supplier_name']} · {b['price_rub']:.2f} ₽\n"
                 f"{verdict}\nСтатусы по сохранённым данным DaData:\n"
                 f"А — {supplier_status(a)} · Б — {supplier_status(b)}"
             )
