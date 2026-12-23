@@ -92,9 +92,66 @@ async def ensure_user(
         return row["id"]
 
 
-# ---------------------------------------------------------------------------
-# Предложения (схема app) — ядро проекта
-# ---------------------------------------------------------------------------
+async def active_purchase(telegram_id: int) -> str | None:
+    pool = await get_pool()
+    return await pool.fetchval(
+        "SELECT active_purchase FROM app.users WHERE telegram_id = $1", telegram_id,
+    )
+
+
+async def list_purchases(telegram_id: int) -> list[asyncpg.Record]:
+    """Раздел без закупки и все закупки пользователя, включая пустые."""
+    pool = await get_pool()
+    return await pool.fetch(
+        """
+        SELECT p.name, p.name IS NOT DISTINCT FROM u.active_purchase AS selected,
+               count(o.id) AS offer_count
+        FROM app.users u
+        CROSS JOIN LATERAL (
+            SELECT NULL::text AS name
+            UNION ALL
+            SELECT name FROM app.purchases WHERE user_id = u.id
+        ) p
+        LEFT JOIN app.offers o ON o.user_id = u.id AND NOT o.is_deleted
+            AND o.purchase_name IS NOT DISTINCT FROM p.name
+        WHERE u.telegram_id = $1
+        GROUP BY p.name, u.active_purchase
+        ORDER BY p.name NULLS FIRST
+        """,
+        telegram_id,
+    )
+
+
+async def create_purchase(telegram_id: int, name: str) -> bool:
+    pool = await get_pool()
+    async with pool.acquire() as conn, conn.transaction():
+        owner = await conn.fetchval(
+            """INSERT INTO app.purchases (user_id, name)
+               SELECT id, $2 FROM app.users WHERE telegram_id = $1
+               ON CONFLICT DO NOTHING RETURNING user_id""",
+            telegram_id, name,
+        )
+        if owner is None:
+            return False
+        await conn.execute("UPDATE app.users SET active_purchase = $2 WHERE id = $1", owner, name)
+        return True
+
+
+async def select_purchase(telegram_id: int, name: str | None) -> bool:
+    pool = await get_pool()
+    return await pool.fetchval(
+        """
+        UPDATE app.users u SET active_purchase = $2
+        WHERE u.telegram_id = $1 AND ($2::text IS NULL OR EXISTS (
+            SELECT FROM app.purchases WHERE user_id = u.id AND name = $2
+        ))
+        RETURNING TRUE
+        """,
+        telegram_id, name,
+    ) is True
+
+
+# Предложения
 
 async def save_offer(
     user_id: int,
@@ -105,6 +162,7 @@ async def save_offer(
     price_rub,
     delivery: str,
     payment: str,
+    purchase_name: str | None = None,
 ) -> dict | None:
     """Сохраняет коммерческое предложение. Возвращает {"id", "number"} или None.
 
@@ -128,12 +186,12 @@ async def save_offer(
                         """
                         INSERT INTO app.offers
                             (user_id, supplier_id, rate_id, price, currency,
-                             price_rub, delivery, payment, number)
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                             price_rub, delivery, payment, number, purchase_name)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                         RETURNING id, number
                         """,
                         user_id, supplier_id, rate_id, price, currency,
-                        price_rub, delivery, payment, row["next_number"],
+                        price_rub, delivery, payment, row["next_number"], purchase_name,
                     )
                 except UniqueViolationError:
                     # Два одновременных сохранения от одного пользователя —
@@ -149,13 +207,14 @@ async def save_offer(
 async def get_user_offers(
     telegram_id: int, *, deleted: bool = False, number: int | None = None,
 ) -> list[asyncpg.Record]:
-    """КП пользователя с профилями поставщиков, отдельно для списка и корзины."""
+    """КП выбранной закупки пользователя, отдельно для списка и корзины."""
     pool = await get_pool()
     async with pool.acquire() as conn:
         return await conn.fetch(
             """
             SELECT o.id, o.number, o.price, o.currency, o.price_rub,
-                   o.delivery, o.payment, o.created_at,
+                   o.delivery, o.payment, o.created_at, o.rate_id, o.purchase_name,
+                   o.xmin::text AS version,
                    s.name        AS supplier_name,
                    s.inn         AS supplier_inn,
                    s.updated_at  AS supplier_updated_at,
@@ -169,6 +228,7 @@ async def get_user_offers(
             JOIN app.users u     ON u.id = o.user_id
             JOIN raw.suppliers s ON s.id = o.supplier_id
             WHERE u.telegram_id = $1 AND o.is_deleted = $2
+              AND o.purchase_name IS NOT DISTINCT FROM u.active_purchase
               AND ($3::integer IS NULL OR o.number = $3)
             ORDER BY o.number DESC
             """,
@@ -183,6 +243,30 @@ async def get_offer_by_number(telegram_id: int, number: int) -> asyncpg.Record |
     """
     offers = await get_user_offers(telegram_id, number=number)
     return offers[0] if offers else None
+
+
+async def update_offer(telegram_id: int, offer: dict) -> bool:
+    """Сохраняет подтверждённый снимок, если КП с момента открытия не менялось."""
+    pool = await get_pool()
+    changed = await pool.fetchval(
+        """
+        UPDATE app.offers o
+        SET price = $4, currency = $5, price_rub = $6, rate_id = $7,
+            delivery = $8, payment = $9, purchase_name = $10, updated_at = now()
+        FROM app.users u
+        WHERE u.id = o.user_id AND u.telegram_id = $1 AND o.number = $2
+          AND o.xmin::text = $3 AND NOT o.is_deleted
+          AND o.purchase_name IS NOT DISTINCT FROM u.active_purchase
+          AND ($10::text IS NULL OR EXISTS (
+              SELECT FROM app.purchases WHERE user_id = u.id AND name = $10
+          ))
+        RETURNING o.id
+        """,
+        telegram_id, offer["number"], offer["version"], offer["price"], offer["currency"],
+        offer["price_rub"], offer["rate_id"], offer["delivery"], offer["payment"],
+        offer["purchase_name"],
+    )
+    return changed is not None
 
 
 async def delete_offer(telegram_id: int, number: int) -> bool:
@@ -209,6 +293,7 @@ async def _set_deleted(telegram_id: int, number: int, deleted: bool) -> bool:
             WHERE o.user_id = u.id
               AND u.telegram_id = $1
               AND o.number = $2
+              AND o.purchase_name IS NOT DISTINCT FROM u.active_purchase
               AND o.is_deleted <> $3
             RETURNING o.id
             """,

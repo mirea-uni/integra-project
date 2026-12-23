@@ -16,12 +16,17 @@ from integrations.dadata_client import find_company, validate_inn
 from integrations.cbr_client import get_rub_rate_info
 from integrations.dates import moscow_time
 from integrations.db import (
+    active_purchase,
+    create_purchase,
     delete_offer,
     ensure_user,
     get_offer_by_number,
     get_user_offers,
+    list_purchases,
     restore_offer,
     save_offer,
+    select_purchase,
+    update_offer,
 )
 from integrations.polza import ask, AIError
 from decimal import Decimal
@@ -48,6 +53,23 @@ AI_ACTIONS = {
     "📖 Термины": "term",
     "📊 Сравнить КП": "compare",
 }
+UNGROUPED = "Без закупки"
+EMPTY_SECTION = "В этом разделе пока нет КП. Выберите другой в «📁 Закупки» или добавьте предложение."
+EDIT_FIELDS = {
+    "💰 Цена": "price",
+    "💱 Валюта": "currency",
+    "🚚 Поставка": "delivery",
+    "💳 Оплата": "payment",
+    "📁 Закупка": "purchase_name",
+}
+
+
+def action_keyboard(*rows):
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=text) for text in row] for row in rows]
+        + [[KeyboardButton(text="❌ Отмена")]],
+        resize_keyboard=True,
+    )
 
 # Главное меню
 main_keyboard = ReplyKeyboardMarkup(
@@ -59,6 +81,10 @@ main_keyboard = ReplyKeyboardMarkup(
         [
             KeyboardButton(text="📋 Мои КП"),
             KeyboardButton(text="📊 Сравнить КП")
+        ],
+        [
+            KeyboardButton(text="📁 Закупки"),
+            KeyboardButton(text="✏️ Редактировать КП")
         ],
         [
             KeyboardButton(text="🔍 Поиск КП"),
@@ -146,6 +172,18 @@ class BrowseForm(StatesGroup):
     restore = State()
 
 
+class PurchaseForm(StatesGroup):
+    select = State()
+    name = State()
+
+
+class EditForm(StatesGroup):
+    number = State()
+    field = State()
+    value = State()
+    confirm = State()
+
+
 class AIForm(StatesGroup):
     source = State()
 
@@ -161,10 +199,12 @@ async def start(message: Message, state: FSMContext):
         first_name=message.from_user.first_name,
     )
 
+    purchase = await active_purchase(message.from_user.id)
     await message.answer(
         "Здравствуйте!\n"
         "Добро пожаловать в бот сравнения "
         "коммерческих предложений.\n\n"
+        f"Текущий раздел: {purchase or UNGROUPED}\n"
         "Выберите действие:",
         reply_markup=main_keyboard
     )
@@ -182,9 +222,11 @@ async def cancel_offer(message: Message, state: FSMContext):
 @dp.message(F.text == "➕ Добавить КП")
 async def add_offer(message: Message, state: FSMContext):
     await state.clear()
+    purchase = await active_purchase(message.from_user.id)
+    await state.update_data(purchase_name=purchase)
     await state.set_state(OfferForm.inn)
     await message.answer(
-        "Введите ИНН поставщика:",
+        f"Раздел: {purchase or UNGROUPED}\nВведите ИНН поставщика:",
         reply_markup=cancel_keyboard
     )
 
@@ -308,19 +350,25 @@ PRICE_PATTERN = re.compile(
 )
 
 
-@dp.message(OfferForm.price, F.text)
-async def get_price(message: Message, state: FSMContext):
+async def read_price(message: Message) -> Decimal | None:
     text = message.text.strip().replace(",", ".")
     if text.startswith("."):
         text = "0" + text
     if not PRICE_PATTERN.fullmatch(text):
         await message.answer("Введите сумму, например 12 500,50. Допустимо до 18 цифр до запятой и двух после.")
-        return
+        return None
     price = Decimal("".join(text.split()))
     if price <= 0:
         await message.answer("Стоимость должна быть больше нуля.")
-        return
+        return None
+    return price
 
+
+@dp.message(OfferForm.price, F.text)
+async def get_price(message: Message, state: FSMContext):
+    price = await read_price(message)
+    if price is None:
+        return
     await state.update_data(price=price)
     await state.set_state(OfferForm.currency)
     await message.answer(
@@ -350,22 +398,28 @@ async def get_delivery(message: Message, state: FSMContext):
     await message.answer("Укажите условия оплаты:")
 
 
+async def calculate_price(message: Message, price: Decimal, currency: str):
+    rate_info = await get_rub_rate_info(currency)
+    if rate_info is None:
+        await message.answer("Не удалось получить курс валюты. Повторите ввод позже или отмените действие.")
+        return None
+    price_rub = (price * rate_info["rate"]).quantize(Decimal("0.01"))
+    rate_note = ""
+    if rate_info.get("rate_date"):
+        rate_note = f"\nКурс ЦБ на {rate_info['rate_date']:%d.%m.%Y}: {rate_info['rate']} ₽."
+        if rate_info.get("fallback"):
+            rate_note += " Обновить курс не удалось. Использован курс из базы."
+    return price_rub, rate_info["rate_id"], rate_note
+
+
 @dp.message(OfferForm.payment, F.text)
 async def get_payment(message: Message, state: FSMContext):
     await state.update_data(payment=message.text)
     data = await state.get_data()
-
-    # Курс ЦБ: для RUB вернёт rate=1 и rate_id=None
-    rate_info = await get_rub_rate_info(data["currency"])
-
-    if rate_info is None:
-        await message.answer(
-            "Не удалось получить курс валюты. Попробуйте позже."
-        )
+    conversion = await calculate_price(message, data["price"], data["currency"])
+    if conversion is None:
         return
-
-    price = data["price"]
-    price_rub = (price * rate_info["rate"]).quantize(Decimal("0.01"))
+    price_rub, rate_id, rate_note = conversion
 
     # Пользователь (на случай, если он не нажимал /start в этот раз)
     user_id = await ensure_user(
@@ -378,12 +432,13 @@ async def get_payment(message: Message, state: FSMContext):
     result = await save_offer(
         user_id=user_id,
         supplier_id=data["supplier_id"],
-        rate_id=rate_info["rate_id"],
-        price=price,
+        rate_id=rate_id,
+        price=data["price"],
         currency=data["currency"],
         price_rub=price_rub,
         delivery=data["delivery"],
         payment=data["payment"],
+        purchase_name=data.get("purchase_name"),
     )
 
     if result is None:
@@ -393,11 +448,6 @@ async def get_payment(message: Message, state: FSMContext):
         return
 
     await state.clear()
-    rate_note = ""
-    if rate_info.get("rate_date"):
-        rate_note = f"\nКурс ЦБ на {rate_info['rate_date']:%d.%m.%Y}: {rate_info['rate']} ₽."
-        if rate_info.get("fallback"):
-            rate_note += " Обновить курс не удалось. Использован курс из базы."
     await message.answer(
         f"✅ Предложение №{result['number']} сохранено. Стоимость: {price_rub:.2f} RUB.{rate_note}",
         reply_markup=main_keyboard
@@ -424,12 +474,12 @@ async def show_offers(message: Message):
 
     if not offers:
         await message.answer(
-            "У вас пока нет сохранённых предложений.",
+            EMPTY_SECTION,
             reply_markup=main_keyboard
         )
         return
 
-    await send_offers(message, offers, "📋 Ваши предложения:")
+    await send_offers(message, offers, f"📋 Мои КП · {offers[0]['purchase_name'] or UNGROUPED}")
 
 
 async def send_offers(message: Message, offers, title: str):
@@ -452,6 +502,183 @@ def offer_number(text: str) -> int | None:
         if 1 <= number <= 2_147_483_647:
             return number
     return None
+
+
+async def purchase_choices(message: Message, state: FSMContext, *, moving: bool):
+    purchases = await list_purchases(message.from_user.id)
+    if not purchases:
+        await ensure_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
+        purchases = await list_purchases(message.from_user.id)
+    # Сохраняем именно тот порядок, который пользователь видит в этом сообщении.
+    await state.update_data(choices=[p["name"] for p in purchases])
+    lines = [
+        f"{i}. {p['name'] or UNGROUPED} · КП: {p['offer_count']}"
+        + (" ✅" if p["selected"] else "")
+        for i, p in enumerate(purchases, 1)
+    ]
+    for page in offer_pages(lines, title="📁 Закупки · ✅ текущий раздел"):
+        await message.answer(page)
+    if moving:
+        await message.answer("Введите номер раздела для переноса КП.", reply_markup=cancel_keyboard)
+    else:
+        await message.answer(
+            "Введите номер раздела или создайте закупку.\n"
+            "Выбор действует для новых КП, поиска, сравнения, отчётов и корзины.",
+            reply_markup=action_keyboard(["➕ Создать закупку"]),
+        )
+
+
+@dp.message(F.text == "📁 Закупки")
+async def show_purchases(message: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(PurchaseForm.select)
+    await purchase_choices(message, state, moving=False)
+
+
+@dp.message(PurchaseForm.select, F.text == "➕ Создать закупку")
+async def start_purchase(message: Message, state: FSMContext):
+    await state.set_state(PurchaseForm.name)
+    await message.answer("Как назвать закупку? Например, «Ноутбуки».", reply_markup=cancel_keyboard)
+
+
+@dp.message(PurchaseForm.name, F.text)
+async def new_purchase(message: Message, state: FSMContext):
+    name = " ".join(message.text.split())
+    if not name or len(name) > 60 or name.casefold() == UNGROUPED.casefold():
+        await message.answer("Введите название до 60 символов. «Без закупки» уже занято.")
+        return
+    if not await create_purchase(message.from_user.id, name):
+        await message.answer("Такая закупка уже есть. Введите другое название.")
+        return
+    await state.clear()
+    await message.answer(f"Создана и выбрана закупка «{name}».", reply_markup=main_keyboard)
+
+
+@dp.message(PurchaseForm.select, F.text)
+async def choose_purchase(message: Message, state: FSMContext):
+    choices = (await state.get_data())["choices"]
+    number = offer_number(message.text)
+    if number is None or number > len(choices):
+        await message.answer("Введите номер раздела из списка.")
+        return
+    name = choices[number - 1]
+    if not await select_purchase(message.from_user.id, name):
+        await message.answer("Раздел недоступен. Выберите другой номер.")
+        return
+    await state.clear()
+    await message.answer(f"Выбран раздел «{name or UNGROUPED}».", reply_markup=main_keyboard)
+
+
+@dp.message(F.text == "✏️ Редактировать КП")
+async def start_edit(message: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(EditForm.number)
+    await message.answer("Введите номер КП из «📋 Мои КП».", reply_markup=cancel_keyboard)
+
+
+@dp.message(EditForm.number, F.text)
+async def edit_number(message: Message, state: FSMContext):
+    number = offer_number(message.text)
+    if number is None:
+        await message.answer("Введите номер КП, например №2.")
+        return
+    offer = await get_offer_by_number(message.from_user.id, number)
+    if offer is None:
+        await message.answer("КП с таким номером нет в текущем разделе. Проверьте номер.")
+        return
+    await state.update_data(offer=dict(offer))
+    await state.set_state(EditForm.field)
+    fields = list(EDIT_FIELDS)
+    await message.answer(
+        f"КП №{number} · {offer['supplier_name']}\n"
+        f"Раздел: {offer['purchase_name'] or UNGROUPED}\n"
+        f"Цена: {offer['price']} {offer['currency']} ({offer['price_rub']:.2f} ₽)\n"
+        f"Поставка: {offer['delivery'][:500]}\nОплата: {offer['payment'][:500]}\n\n"
+        "Что изменить?",
+        reply_markup=action_keyboard(fields[:2], fields[2:4], fields[4:]),
+    )
+
+
+@dp.message(EditForm.field, F.text)
+async def edit_field(message: Message, state: FSMContext):
+    field = EDIT_FIELDS.get(message.text)
+    if not field:
+        await message.answer("Выберите поле на клавиатуре.")
+        return
+    await state.update_data(field=field)
+    await state.set_state(EditForm.value)
+    if field == "purchase_name":
+        await purchase_choices(message, state, moving=True)
+        return
+    prompts = {
+        "price": "Введите новую цену.",
+        "currency": "Выберите новую валюту. Число в поле цены сохранится.",
+        "delivery": "Введите новый срок поставки.",
+        "payment": "Введите новые условия оплаты.",
+    }
+    keyboard = currency_keyboard if field == "currency" else cancel_keyboard
+    await message.answer(prompts[field], reply_markup=keyboard)
+
+
+@dp.message(EditForm.value, F.text)
+async def edit_value(message: Message, state: FSMContext):
+    data = await state.get_data()
+    offer = data["offer"].copy()
+    field = data["field"]
+    value = message.text.strip()
+    if field == "price":
+        value = await read_price(message)
+        if value is None:
+            return
+    elif field == "currency":
+        if value not in ("RUB", "USD", "EUR"):
+            await message.answer("Выберите RUB, USD или EUR.")
+            return
+    elif field == "purchase_name":
+        number = offer_number(value)
+        if number is None or number > len(data["choices"]):
+            await message.answer("Введите номер раздела из списка.")
+            return
+        value = data["choices"][number - 1]
+    elif not value:
+        await message.answer("Введите непустой текст.")
+        return
+
+    offer[field] = value
+    if field in ("price", "currency"):
+        conversion = await calculate_price(message, offer["price"], offer["currency"])
+        if conversion is None:
+            return
+        offer["price_rub"], offer["rate_id"], note = conversion
+        preview = f"Цена: {offer['price']} {offer['currency']} ({offer['price_rub']:.2f} ₽){note}"
+    elif field == "purchase_name":
+        preview = f"Раздел: {value or UNGROUPED}"
+    else:
+        label = "Поставка" if field == "delivery" else "Оплата"
+        preview = f"{label}: {value}"
+
+    await state.update_data(offer=offer)
+    await state.set_state(EditForm.confirm)
+    for page in offer_pages([preview], title=f"КП №{offer['number']} · Проверьте изменения"):
+        await message.answer(page)
+    await message.answer("Сохранить изменения?", reply_markup=action_keyboard(["✅ Сохранить"]))
+
+
+@dp.message(EditForm.confirm, F.text == "✅ Сохранить")
+async def confirm_edit(message: Message, state: FSMContext):
+    offer = (await state.get_data())["offer"]
+    saved = await update_offer(message.from_user.id, offer)
+    await state.clear()
+    if saved:
+        text = f"КП №{offer['number']} обновлено. Раздел: {offer['purchase_name'] or UNGROUPED}."
+    else:
+        text = "КП или выбранный раздел изменились. Откройте КП заново."
+    await message.answer(text, reply_markup=main_keyboard)
+
+
+@dp.message(EditForm.confirm)
+async def check_edit(message: Message):
+    await message.answer("Нажмите «✅ Сохранить» или «❌ Отмена».")
 
 
 @dp.message(F.text == "🔍 Поиск КП")
@@ -547,7 +774,7 @@ async def delete_offer_start(message: Message, state: FSMContext):
     offers = await get_user_offers(message.from_user.id)
     if not offers:
         await message.answer(
-            "У вас пока нет сохранённых предложений.",
+            EMPTY_SECTION,
             reply_markup=main_keyboard
         )
         return
@@ -615,7 +842,7 @@ async def show_statistics(message: Message):
 
     if not offers:
         await message.answer(
-            "У вас пока нет сохранённых предложений.",
+            EMPTY_SECTION,
             reply_markup=main_keyboard
         )
         return
@@ -630,7 +857,7 @@ async def show_statistics(message: Message):
     savings = max_price - min_price
 
     await message.answer(
-        "📈 Статистика предложений\n\n"
+        f"📈 Статистика · {offers[0]['purchase_name'] or UNGROUPED}\n\n"
         f"📋 Количество: {len(offers)}\n"
         f"📉 Минимальная цена: {min_price:.2f} ₽\n"
         f"📈 Максимальная цена: {max_price:.2f} ₽\n"
@@ -648,7 +875,7 @@ async def export_excel(message: Message):
 
     if not offers:
         await message.answer(
-            "У вас пока нет сохранённых предложений.",
+            EMPTY_SECTION,
             reply_markup=main_keyboard
         )
         return
@@ -665,7 +892,8 @@ async def export_excel(message: Message):
         "Цена в рублях",
         "Срок поставки",
         "Условия оплаты",
-        "Дата"
+        "Дата",
+        "Закупка",
     ]
 
     ws.append(headers)
@@ -692,7 +920,8 @@ async def export_excel(message: Message):
             o["price_rub"],
             o["delivery"],
             o["payment"],
-            moscow_time(o["created_at"]).strftime("%d.%m.%Y")
+            moscow_time(o["created_at"]).strftime("%d.%m.%Y"),
+            o["purchase_name"] or UNGROUPED,
         ])
 
         for cell in ws[ws.max_row]:
@@ -702,9 +931,9 @@ async def export_excel(message: Message):
         ws.cell(ws.max_row, 3).number_format = "#,##0.00"
         ws.cell(ws.max_row, 5).number_format = "#,##0.00"
 
-    widths = [10, 40, 18, 12, 20, 22, 35, 15]
+    widths = [10, 40, 18, 12, 20, 22, 35, 15, 32]
 
-    for column, width in zip("ABCDEFGH", widths):
+    for column, width in zip("ABCDEFGHI", widths):
         ws.column_dimensions[column].width = width
 
     ws.freeze_panes = "A2"
@@ -720,7 +949,7 @@ async def export_excel(message: Message):
 
     await message.answer_document(
         document,
-        caption="📊 Ваш отчёт по коммерческим предложениям.",
+        caption=f"📊 Отчёт по КП · {offers[0]['purchase_name'] or UNGROUPED}",
         reply_markup=main_keyboard
     )
 
@@ -731,7 +960,7 @@ async def show_price_chart(message: Message):
 
     if not offers:
         await message.answer(
-            "У вас пока нет сохранённых предложений.",
+            EMPTY_SECTION,
             reply_markup=main_keyboard
         )
         return
@@ -829,7 +1058,7 @@ async def show_price_chart(message: Message):
     await message.answer_photo(
         photo,
         caption=(
-            "📊 Сравнение цен поставщиков\n\n"
+            f"📊 Сравнение цен · {offers[0]['purchase_name'] or UNGROUPED}\n\n"
    	      "🟩 Минимальная цена\n"
    	           "🟦 Остальные предложения\n\n"
    	      "До 10 самых дешёвых предложений."
@@ -876,7 +1105,7 @@ async def start_ai(message: Message, state: FSMContext):
     elif mode == "compare":
         offers = await get_user_offers(message.from_user.id)
         if len(offers) < 2:
-            await message.answer("Для сравнения добавьте хотя бы два КП.", reply_markup=main_keyboard)
+            await message.answer("Для сравнения нужны два КП в одном разделе.", reply_markup=main_keyboard)
             return
         hint = "Введите два номера через пробел, например 12 15. Последние КП:\n"
         hint += "\n".join(
