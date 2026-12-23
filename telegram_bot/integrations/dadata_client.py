@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 
 import httpx
 
+from .dates import MOSCOW, moscow_time
 from .db import get_supplier_by_inn, log_integration, save_supplier
 
 API_URL = "https://suggestions.dadata.ru/suggestions/api/4_1/rs/findById/party"
@@ -77,7 +78,7 @@ async def find_company(inn: str) -> dict | None:
     # 1. Кэш: свежая запись (младше недели) — берём из базы, API не трогаем
     cached = await get_supplier_by_inn(inn)
     if cached is not None:
-        age = datetime.now() - cached["updated_at"]
+        age = datetime.now(MOSCOW) - moscow_time(cached["updated_at"])
         if age.days < SUPPLIER_CACHE_DAYS:
             return dict(cached)
     # Если запись в кэше устарела — идём в DaData за свежими данными,

@@ -1,6 +1,7 @@
 import logging
 import os
 import re
+import time
 from collections import Counter
 
 import httpx
@@ -49,21 +50,25 @@ def numbers(text: str) -> Counter:
         n.replace(",", ".")
         for n in re.findall(r"\d+(?:[.,]\d+)?%?", text)
     )
+
+
 async def ask(mode: str, source: str) -> str:
     summary = f"{mode}: {len(source)} симв."
+    start = time.monotonic()
     try:
         result = await _request(mode, source)
     except AIError as exc:
         cause = exc.__cause__ or exc
-        await _log(summary, "error", (str(cause) or type(cause).__name__)[:300])
+        await _log(summary, "error", (str(cause) or type(cause).__name__)[:300], start)
         raise
-    await _log(summary, "success", None)
+    await _log(summary, "success", None, start)
     return result
 
 
-async def _log(summary, status, error):
+async def _log(summary, status, error, start):
+    duration_ms = int((time.monotonic() - start) * 1000)
     try:
-        await log_integration("polza", summary, status, error)
+        await log_integration("polza", summary, status, error, duration_ms)
     except Exception:
         logging.exception("Не удалось записать вызов Polza.ai в tech.integration_log")
 

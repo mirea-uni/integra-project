@@ -3,8 +3,8 @@
 Строка подключения берётся из переменной окружения DB_DSN (файл .env).
 Таблицы лежат в схемах raw, app, tech — см. документ «Структура хранения данных».
 
-Часовой пояс: сервер БД работает в UTC, поэтому пул открывается с зоной
-Europe/Moscow — всё время пишется и читается сразу по Москве.
+Для timestamp без часового пояса используем московское время.
+Значения timestamptz asyncpg возвращает в UTC.
 """
 import os
 from datetime import date
@@ -146,21 +146,19 @@ async def save_offer(
                 return dict(saved)
 
 
-async def get_user_offers(telegram_id: int) -> list[asyncpg.Record]:
-    """Возвращает предложения пользователя (не удалённые, не более 50, свежие первыми).
-
-    В каждой записи, помимо полей предложения, есть профиль поставщика из DaData:
-    supplier_status (ACTIVE/LIQUIDATED/...), supplier_opf, supplier_okved,
-    supplier_reg_date, supplier_region, supplier_director.
-    Их можно передавать в ИИ для оценки надёжности поставщика.
-    """
+async def get_user_offers(
+    telegram_id: int, *, deleted: bool = False, number: int | None = None,
+) -> list[asyncpg.Record]:
+    """КП пользователя с профилями поставщиков, отдельно для списка и корзины."""
     pool = await get_pool()
     async with pool.acquire() as conn:
         return await conn.fetch(
             """
             SELECT o.id, o.number, o.price, o.currency, o.price_rub,
                    o.delivery, o.payment, o.created_at,
-                   s.name  AS supplier_name,
+                   s.name        AS supplier_name,
+                   s.inn         AS supplier_inn,
+                   s.updated_at  AS supplier_updated_at,
                    s.status      AS supplier_status,
                    s.opf         AS supplier_opf,
                    s.okved       AS supplier_okved,
@@ -170,11 +168,11 @@ async def get_user_offers(telegram_id: int) -> list[asyncpg.Record]:
             FROM app.offers o
             JOIN app.users u     ON u.id = o.user_id
             JOIN raw.suppliers s ON s.id = o.supplier_id
-            WHERE u.telegram_id = $1 AND o.is_deleted = FALSE
+            WHERE u.telegram_id = $1 AND o.is_deleted = $2
+              AND ($3::integer IS NULL OR o.number = $3)
             ORDER BY o.number DESC
-            LIMIT 50
             """,
-            telegram_id,
+            telegram_id, deleted, number,
         )
 
 
@@ -183,20 +181,8 @@ async def get_offer_by_number(telegram_id: int, number: int) -> asyncpg.Record |
 
     Учитываются только не удалённые предложения.
     """
-    pool = await get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchrow(
-            """
-            SELECT o.id, o.number, o.price, o.currency, o.price_rub,
-                   o.delivery, o.payment, o.created_at,
-                   s.name AS supplier_name
-            FROM app.offers o
-            JOIN app.users u     ON u.id = o.user_id
-            JOIN raw.suppliers s ON s.id = o.supplier_id
-            WHERE u.telegram_id = $1 AND o.number = $2 AND o.is_deleted = FALSE
-            """,
-            telegram_id, number,
-        )
+    offers = await get_user_offers(telegram_id, number=number)
+    return offers[0] if offers else None
 
 
 async def delete_offer(telegram_id: int, number: int) -> bool:
@@ -204,22 +190,31 @@ async def delete_offer(telegram_id: int, number: int) -> bool:
 
     Возвращает True, если предложение с таким номером нашлось.
     """
+    return await _set_deleted(telegram_id, number, True)
+
+
+async def restore_offer(telegram_id: int, number: int) -> bool:
+    """Восстанавливает КП из корзины владельца с прежним номером."""
+    return await _set_deleted(telegram_id, number, False)
+
+
+async def _set_deleted(telegram_id: int, number: int, deleted: bool) -> bool:
     pool = await get_pool()
     async with pool.acquire() as conn:
-        deleted_id = await conn.fetchval(
+        changed_id = await conn.fetchval(
             """
             UPDATE app.offers o
-            SET is_deleted = TRUE, updated_at = now()
+            SET is_deleted = $3, updated_at = now()
             FROM app.users u
             WHERE o.user_id = u.id
               AND u.telegram_id = $1
               AND o.number = $2
-              AND o.is_deleted = FALSE
+              AND o.is_deleted <> $3
             RETURNING o.id
             """,
-            telegram_id, number,
+            telegram_id, number, deleted,
         )
-        return deleted_id is not None
+        return changed_id is not None
 
 
 # ---------------------------------------------------------------------------

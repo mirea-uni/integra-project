@@ -1,6 +1,6 @@
 import os
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import httpx
 
@@ -20,7 +20,8 @@ class AITests(IsolatedAsyncioTestCase):
             json={"choices": [{"message": {"content": "1. Поставка за 5 дней"}}]},
         )
         self.assertEqual(await ask("summary", "5 дней"), "• Поставка за 5 дней")
-        log.assert_awaited_once_with("polza", "summary: 6 симв.", "success", None)
+        log.assert_awaited_once_with("polza", "summary: 6 симв.", "success", None, ANY)
+        self.assertGreaterEqual(log.await_args.args[4], 0)
         payload = post.await_args.kwargs["json"]
         self.assertEqual(post.await_args.args[0], "https://polza.ai/api/v1/chat/completions")
         self.assertEqual(post.await_args.kwargs["headers"]["Authorization"], "Bearer test")
@@ -35,7 +36,8 @@ class AITests(IsolatedAsyncioTestCase):
         with self.assertRaises(AIError):
             await ask("term", "аванс")
         self.assertEqual(post.await_args.kwargs["json"]["model"], "provider/custom")
-        log.assert_awaited_with("polza", "term: 5 симв.", "error", "x" * 300)
+        log.assert_awaited_with("polza", "term: 5 симв.", "error", "x" * 300, ANY)
+        self.assertGreaterEqual(log.await_args.args[4], 0)
         self.assertEqual(log.await_count, 3)
 
     @patch("bot.ask", return_value="Ответ")
