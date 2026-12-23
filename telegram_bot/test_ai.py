@@ -70,3 +70,20 @@ class AITests(IsolatedAsyncioTestCase):
         message.text = "1 99"
         await bot.process_ai(message, state)
         model.assert_not_awaited()
+
+    @patch.dict(os.environ, POLZA_API_KEY="test")
+    @patch("integrations.polza.log_integration")
+    @patch("httpx.AsyncClient.post")
+    async def test_number_normalization(self, post, log):
+        post.return_value = httpx.Response(
+            200, request=httpx.Request("POST", "https://example.org"),
+            json={"choices": [{"message": {"content": "30 000 ₽"}}]},
+        )
+        self.assertEqual(await ask("compare", "30000.00 ₽"), "30 000 ₽")
+
+        post.return_value = httpx.Response(
+            200, request=httpx.Request("POST", "https://example.org"),
+            json={"choices": [{"message": {"content": "30001 ₽"}}]},
+        )
+        with self.assertRaises(AIError):
+            await ask("compare", "30000.00 ₽")

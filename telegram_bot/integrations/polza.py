@@ -59,7 +59,7 @@ def numbers(text: str) -> Counter:
     )
     text = re.sub(r"\s+%", "%", text)
     return Counter(
-        n.replace(",", ".")
+        (format(Decimal(n.rstrip("%").replace(",", ".")).normalize(), "f") + ("%" if n.endswith("%") else ""))
         for n in re.findall(r"\d+(?:[.,]\d+)?%?", text)
     )
 
