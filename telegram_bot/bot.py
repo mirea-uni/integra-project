@@ -4,6 +4,9 @@ import re
 import logging
 import traceback
 
+from datetime import datetime, timezone
+from aiogram.exceptions import TelegramNetworkError
+from aiogram import BaseMiddleware
 from aiogram.types import ErrorEvent
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
@@ -46,6 +49,9 @@ logging.basicConfig(
 )
 bot = Bot(token=os.environ["BOT_TOKEN"])
 dp = Dispatcher(events_isolation=SimpleEventIsolation())
+connection_lost_at = None
+connection_restored_at = None
+notified_chats = set()
 
 AI_ACTIONS = {
     "✍️ Стиль": "style",
@@ -1195,10 +1201,63 @@ async def handle_error(event: ErrorEvent):
             )
 
     return True
+class ConnectionMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        global connection_restored_at
 
+        if connection_lost_at is not None and connection_restored_at is None:
+            connection_restored_at = datetime.now(timezone.utc)
+            logging.info("Связь восстановлена")
+        if (
+            connection_lost_at is not None
+            and connection_restored_at is not None
+            and connection_lost_at <= event.date <= connection_restored_at
+            and event.chat.id not in notified_chats
+        ):
+            try:
+                await event.answer(
+                    "🟢 Связь восстановлена!\n\n"
+                    "Бот снова работает. Приносим извинения "
+                    "за временные неудобства.\n\n"
+                    "Спасибо за понимание!"
+                )
+                notified_chats.add(event.chat.id)
+            except TelegramNetworkError:
+                pass
+
+        return await handler(event, data)
+
+
+dp.message.outer_middleware(ConnectionMiddleware())
+async def monitor_connection():
+    global connection_lost_at, connection_restored_at
+
+    while True:
+        try:
+            await bot.get_me(request_timeout=5)
+
+            if connection_lost_at is not None and connection_restored_at is None:
+                connection_restored_at = datetime.now(timezone.utc)
+                logging.info("Связь восстановлена")
+
+        except (TelegramNetworkError, asyncio.TimeoutError):
+            if connection_lost_at is None or connection_restored_at is not None:
+                connection_lost_at = datetime.now(timezone.utc)
+                connection_restored_at = None
+                notified_chats.clear()
+                logging.warning("Связь потеряна")
+
+        await asyncio.sleep(10)
 async def main():
     print("Bot started")
-    await dp.start_polling(bot)
+
+    monitor_task = asyncio.create_task(monitor_connection())
+
+    try:
+        await dp.start_polling(bot)
+    finally:
+        monitor_task.cancel()
+        await asyncio.gather(monitor_task, return_exceptions=True)
 
 
 if __name__ == "__main__":

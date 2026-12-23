@@ -233,3 +233,31 @@ class OfferTests(IsolatedAsyncioTestCase):
 
         message.answer.assert_awaited_once()
         self.assertTrue(result)
+    async def test_connection_restored(self):
+        from datetime import datetime, timezone, timedelta
+
+        now = datetime.now(timezone.utc)
+        message = Mock(
+            date=now - timedelta(seconds=30),
+            chat=Mock(id=7),
+            answer=AsyncMock()
+        )
+        handler = AsyncMock()
+
+        with (
+            patch.object(bot, "connection_lost_at",
+                         now - timedelta(minutes=1)),
+            patch.object(bot, "connection_restored_at", now),
+            patch.object(bot, "notified_chats", set()),
+        ):
+            middleware = bot.ConnectionMiddleware()
+
+            await middleware(handler, message, {})
+            await middleware(handler, message, {})
+
+            message.answer.assert_awaited_once()
+            self.assertIn(
+                "Связь восстановлена!",
+                message.answer.await_args.args[0]
+            )
+            self.assertEqual(handler.await_count, 2)
