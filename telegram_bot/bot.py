@@ -43,25 +43,43 @@ bot = Bot(token=os.environ["BOT_TOKEN"])
 dp = Dispatcher(events_isolation=SimpleEventIsolation())
 
 AI_ACTIONS = {
-    "✍️ Деловой стиль": "style",
+    "✍️ Стиль": "style",
     "📝 Выжимка": "summary",
-    "📖 Объяснить термин": "term",
-    "📊 Сравнить предложения": "compare",
+    "📖 Термины": "term",
+    "📊 Сравнить КП": "compare",
 }
 
 # Главное меню
 main_keyboard = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="➕ Добавить предложение")],
-        [KeyboardButton(text="📎 Загрузить КП")],
-        [KeyboardButton(text="📋 Мои предложения"), KeyboardButton(text="🔍 Поиск КП")],
-        [KeyboardButton(text="🏢 Карточка поставщика")],
-        [KeyboardButton(text="📊 Сравнить предложения")],
-        [KeyboardButton(text="✍️ Деловой стиль"), KeyboardButton(text="📝 Выжимка")],
-        [KeyboardButton(text="📖 Объяснить термин")],
-        [KeyboardButton(text="📈 Статистика"), KeyboardButton(text="📊 График цен")],
-        [KeyboardButton(text="📥 Скачать Excel")],
-        [KeyboardButton(text="🗑 Удалить КП"), KeyboardButton(text="♻️ Корзина")]
+        [
+            KeyboardButton(text="➕ Добавить КП"),
+            KeyboardButton(text="📎 Загрузить КП")
+        ],
+        [
+            KeyboardButton(text="📋 Мои КП"),
+            KeyboardButton(text="📊 Сравнить КП")
+        ],
+        [
+            KeyboardButton(text="🔍 Поиск КП"),
+            KeyboardButton(text="🏢 Карточка поставщика")
+        ],
+        [
+            KeyboardButton(text="✍️ Стиль"),
+            KeyboardButton(text="📝 Выжимка")
+        ],
+        [
+            KeyboardButton(text="📖 Термины"),
+            KeyboardButton(text="📈 Статистика")
+        ],
+        [
+            KeyboardButton(text="📥 Excel"),
+            KeyboardButton(text="📊 График")
+        ],
+        [
+            KeyboardButton(text="🗑 Удалить КП"),
+            KeyboardButton(text="♻️ Корзина")
+        ]
     ],
     resize_keyboard=True
 )
@@ -161,7 +179,7 @@ async def cancel_offer(message: Message, state: FSMContext):
     )
 
 
-@dp.message(F.text == "➕ Добавить предложение")
+@dp.message(F.text == "➕ Добавить КП")
 async def add_offer(message: Message, state: FSMContext):
     await state.clear()
     await state.set_state(OfferForm.inn)
@@ -400,7 +418,7 @@ def offer_pages(blocks, limit=4096, *, title="📋 Ваши предложени
     yield page
 
 # Просмотр предложений
-@dp.message(F.text == "📋 Мои предложения")
+@dp.message(F.text == "📋 Мои КП")
 async def show_offers(message: Message):
     offers = await get_user_offers(message.from_user.id)
 
@@ -447,7 +465,7 @@ async def start_search(message: Message, state: FSMContext):
 async def start_supplier(message: Message, state: FSMContext):
     await state.clear()
     await state.set_state(BrowseForm.supplier)
-    await message.answer("Введите номер КП из «📋 Мои предложения».", reply_markup=cancel_keyboard)
+    await message.answer("Введите номер КП из «📋 Мои КП».", reply_markup=cancel_keyboard)
 
 
 @dp.message(F.text == "♻️ Корзина")
@@ -552,7 +570,7 @@ async def delete_offer_choose(message: Message, state: FSMContext):
     if offer is None:
         await message.answer(
             "КП с таким номером нет в вашем списке. "
-            "Проверьте номер в «📋 Мои предложения»."
+            "Проверьте номер в «📋 Мои КП»."
         )
         return
 
@@ -624,7 +642,7 @@ async def show_statistics(message: Message):
     )
 
 # Экспорт предложений в Excel
-@dp.message(F.text == "📥 Скачать Excel")
+@dp.message(F.text == "📥 Excel")
 async def export_excel(message: Message):
     offers = await get_user_offers(message.from_user.id)
 
@@ -706,8 +724,8 @@ async def export_excel(message: Message):
         reply_markup=main_keyboard
     )
 
-# График цен предложений
-@dp.message(F.text == "📊 График цен")
+# График предложений
+@dp.message(F.text == "📊 График")
 async def show_price_chart(message: Message):
     offers = await get_user_offers(message.from_user.id)
 
@@ -866,7 +884,7 @@ async def start_ai(message: Message, state: FSMContext):
             for o in offers[:10]
         )
         if len(offers) > 10:
-            hint += "\nМожно указать и другие номера из «Мои предложения»."
+            hint += "\nМожно указать и другие номера из «Мои КП»."
     await state.set_state(AIForm.source)
     await state.update_data(mode=mode)
     await message.answer(hint, reply_markup=cancel_keyboard)
