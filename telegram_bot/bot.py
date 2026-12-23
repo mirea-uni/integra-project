@@ -5,7 +5,9 @@ import logging
 import traceback
 
 from datetime import datetime, timezone
-from aiogram.exceptions import TelegramNetworkError
+from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
+from aiohttp import ClientError
+from integrations.attachments import check_file, extract_text, DocumentError
 from aiogram import BaseMiddleware
 from aiogram.types import ErrorEvent
 from aiogram import Bot, Dispatcher, F
@@ -164,6 +166,9 @@ class OfferForm(StatesGroup):
 class UploadForm(StatesGroup):
     consent = State()
     document = State()
+    value = State()
+    edit = State()
+    review = State()
 
 
 # Этапы удаления предложения
@@ -272,7 +277,8 @@ async def accept_upload(message: Message, state: FSMContext):
     await state.set_state(UploadForm.document)
 
     await message.answer(
-        "Отправьте файл коммерческого предложения.",
+        "Отправьте КП в PDF с текстом, DOCX или XLSX до 5 МБ. "
+        "Бот передаст извлечённый текст в Polza.ai для анализа.",
         reply_markup=ReplyKeyboardMarkup(
             keyboard=[
                 [KeyboardButton(text="❌ Отказаться")]
@@ -284,13 +290,133 @@ async def accept_upload(message: Message, state: FSMContext):
 # Получение файла
 @dp.message(UploadForm.document, F.document)
 async def receive_document(message: Message, state: FSMContext):
-    await state.clear()
+    doc = message.document
+    try:
+        check_file(doc.file_name, doc.file_size)
+        buffer = BytesIO()
+        await message.bot.download(doc, destination=buffer, timeout=30)
+        source = await asyncio.to_thread(extract_text, doc.file_name, buffer.getvalue())
+    except DocumentError as exc:
+        await message.answer(f"{exc} Отправьте другой файл или нажмите «❌ Отказаться».")
+        return
+    except (TelegramAPIError, ClientError, asyncio.TimeoutError):
+        await message.answer("Не удалось скачать файл из Telegram. Отправьте его ещё раз.")
+        return
 
+    await state.clear()
+    await message.answer("Анализирую условия КП…", reply_markup=main_keyboard)
+    try:
+        result = await ask("document", source)
+    except AIError as exc:
+        await message.answer(str(exc))
+        return
+    if not result["is_offer"]:
+        await message.answer("ИИ не распознал коммерческое предложение. Проверьте документ.")
+        return
     await message.answer(
-        "Файл получен.\n"
-        "Обработка файла с помощью ИИ пока не подключена.",
-        reply_markup=main_keyboard
+        f"📄 Анализ исходного КП\nПоставщик: {result.get('supplier_name', 'не указан')}\n"
+        f"Риски: {result.get('risks', 'нет оценки')}\nВывод: {result.get('conclusion', 'нет оценки')}"
     )
+    draft = {key: result.get(key) for key in DRAFT_FIELDS.values()}
+    if draft["price"]:
+        draft["price"] = Decimal(draft["price"])
+    currency = (draft["currency"] or "").upper()
+    draft["currency"] = currency if currency in ("RUB", "USD", "EUR") else None
+    draft["purchase_name"] = await active_purchase(message.from_user.id)
+    await state.update_data(**draft)
+    await review_upload(message, state)
+
+
+DRAFT_FIELDS = {"🏢 ИНН": "inn", **{k: v for k, v in EDIT_FIELDS.items() if v != "purchase_name"}}
+DRAFT_HINTS = {
+    "inn": "Введите ИНН поставщика.",
+    "price": "Введите итоговую стоимость.",
+    "currency": "Выберите валюту.",
+    "delivery": "Введите срок поставки.",
+    "payment": "Введите условия оплаты.",
+}
+
+
+async def request_value(message, state, field, reason=""):
+    await state.update_data(field=field)
+    await state.set_state(UploadForm.value)
+    await message.answer(
+        reason + DRAFT_HINTS[field],
+        reply_markup=currency_keyboard if field == "currency" else cancel_keyboard,
+    )
+
+
+async def review_upload(message, state):
+    data = await state.get_data()
+    inn = data.get("inn") or ""
+    if not re.fullmatch(r"[0-9]{10}(?:[0-9]{2})?", inn) or not validate_inn(inn):
+        return await request_value(message, state, "inn", "ИНН отсутствует или неверен. ")
+    if not data.get("supplier_id"):
+        company = await find_company(inn)
+        if not company:
+            return await request_value(message, state, "inn", "DaData не подтвердила поставщика. ")
+        data = await state.update_data(supplier_id=company["id"], supplier_name=company["name"])
+    for field in DRAFT_FIELDS.values():
+        if not data.get(field):
+            return await request_value(message, state, field, "Не удалось определить поле. ")
+    conversion = await calculate_price(message, data["price"], data["currency"])
+    if conversion is None:
+        return await request_value(message, state, "currency")
+    price_rub, _, note = conversion
+    await state.update_data(conversion=conversion)
+    await state.set_state(UploadForm.review)
+    await message.answer(
+        f"📄 Проверьте КП перед сохранением\nРаздел: {data['purchase_name'] or UNGROUPED}\n"
+        f"Поставщик по DaData: {data['supplier_name']}\nИНН: {inn}\n"
+        f"Цена: {data['price']:.2f} {data['currency']} ({price_rub:.2f} ₽){note}\n"
+        f"Поставка: {data['delivery']}\nОплата: {data['payment']}",
+        reply_markup=action_keyboard(["✅ Сохранить", "✏️ Исправить"]),
+    )
+
+
+@dp.message(UploadForm.review, F.text == "✅ Сохранить")
+async def confirm_upload(message: Message, state: FSMContext):
+    data = await state.get_data()
+    await persist_offer(message, state, data, data["conversion"])
+
+
+@dp.message(UploadForm.review, F.text == "✏️ Исправить")
+async def edit_upload(message: Message, state: FSMContext):
+    await state.set_state(UploadForm.edit)
+    labels = list(DRAFT_FIELDS)
+    await message.answer("Что исправить?", reply_markup=action_keyboard(labels[:1], labels[1:3], labels[3:]))
+
+
+@dp.message(UploadForm.edit, F.text.in_(set(DRAFT_FIELDS)))
+async def select_upload_field(message: Message, state: FSMContext):
+    await request_value(message, state, DRAFT_FIELDS[message.text])
+
+
+@dp.message(UploadForm.value, F.text)
+async def update_upload(message: Message, state: FSMContext):
+    field = (await state.get_data())["field"]
+    value = message.text.strip()
+    if field == "price":
+        value = await read_price(message)
+        if value is None:
+            return
+    elif field == "currency":
+        value = value.upper()
+        if value not in ("RUB", "USD", "EUR"):
+            return await message.answer("Выберите RUB, USD или EUR.")
+    elif field == "inn":
+        await state.update_data(supplier_id=None, supplier_name=None)
+    elif not value or len(value) > 600:
+        return await message.answer("Введите от 1 до 600 символов.")
+    await state.update_data(**{field: value})
+    await review_upload(message, state)
+
+
+@dp.message(UploadForm.review)
+@dp.message(UploadForm.edit)
+@dp.message(UploadForm.value)
+async def check_upload_action(message: Message):
+    await message.answer("Используйте кнопки для текущего шага или отмените действие.")
 
 
 # Проверка согласия
@@ -425,6 +551,10 @@ async def get_payment(message: Message, state: FSMContext):
     conversion = await calculate_price(message, data["price"], data["currency"])
     if conversion is None:
         return
+    await persist_offer(message, state, data, conversion)
+
+
+async def persist_offer(message, state, data, conversion):
     price_rub, rate_id, rate_note = conversion
 
     # Пользователь (на случай, если он не нажимал /start в этот раз)
