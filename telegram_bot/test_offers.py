@@ -92,3 +92,34 @@ class OfferTests(IsolatedAsyncioTestCase):
         await bot.delete_offer_choose(message, state)
         state.set_state.assert_not_awaited()
         self.assertIn("нет в вашем списке", message.answer.await_args.args[0])
+    async def test_global_error_handler(self):
+        message = Mock(answer=AsyncMock())
+        event = Mock(
+            exception=ConnectionError("Database unavailable"),
+            update=Mock(message=message)
+        )
+
+        with self.assertLogs(level="ERROR"):
+            result = await bot.handle_error(event)
+
+        message.answer.assert_awaited_once_with(
+            "⚠️ Временная ошибка. Попробуйте позже."
+        )
+        self.assertTrue(result)
+
+    async def test_error_notification_failure(self):
+        message = Mock(
+            answer=AsyncMock(
+                side_effect=ConnectionError("Network unavailable")
+            )
+        )
+        event = Mock(
+            exception=ConnectionError("Database unavailable"),
+            update=Mock(message=message)
+        )
+
+        with self.assertLogs(level="ERROR"):
+            result = await bot.handle_error(event)
+
+        message.answer.assert_awaited_once()
+        self.assertTrue(result)

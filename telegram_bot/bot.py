@@ -1,7 +1,9 @@
 import asyncio
 import os
 import re
+import logging
 
+from aiogram.types import ErrorEvent
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
@@ -30,7 +32,10 @@ from matplotlib.patches import FancyBboxPatch
 from matplotlib.ticker import FuncFormatter
 
 load_dotenv()
-
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+)
 bot = Bot(token=os.environ["BOT_TOKEN"])
 dp = Dispatcher(events_isolation=SimpleEventIsolation())
 
@@ -801,6 +806,27 @@ async def process_ai(message: Message, state: FSMContext):
     await message.answer(f"🤖 Ответ ИИ · проверьте перед использованием\n\n{result}")
 
 
+@dp.error()
+async def handle_error(event: ErrorEvent):
+    logging.error(
+        "Ошибка при обработке запроса: %s",
+        type(event.exception).__name__
+    )
+
+    message = event.update.message
+
+    if message is not None:
+        try:
+            await message.answer(
+                "⚠️ Временная ошибка. Попробуйте позже."
+            )
+        except Exception as exc:
+            logging.error(
+                "Не удалось отправить сообщение: %s",
+                type(exc).__name__
+            )
+
+    return True
 
 async def main():
     print("Bot started")
